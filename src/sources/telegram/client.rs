@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use tdlib_rs::{
-    enums::{AuthorizationState, Chat, ChatTheme, MessageContent, MessageSender, PaidMedia, Update},
+    enums::{
+        AuthorizationState, Chat, ChatTheme, MessageContent, MessageSender, PaidMedia, Update,
+    },
     functions, types,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -547,9 +549,10 @@ fn extract_message_content(content: &MessageContent) -> Content {
         MessageBasicGroupChatCreate(m) => text_only(format!("[Basic group created] {}", m.title)),
         MessageSupergroupChatCreate(m) => text_only(format!("[Supergroup created] {}", m.title)),
         MessageChatChangeTitle(m) => text_only(format!("[Chat title changed] {}", m.title)),
-        MessageChatChangePhoto(m) => {
-            with_media(Some("[Chat photo changed]".into()), photo_ids(&m.photo.sizes))
-        }
+        MessageChatChangePhoto(m) => with_media(
+            Some("[Chat photo changed]".into()),
+            photo_ids(&m.photo.sizes),
+        ),
         MessageChatSetBackground(m) => {
             let bg = &m.background.background;
             let media = bg
