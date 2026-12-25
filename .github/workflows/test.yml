@@ -15,7 +15,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libc++1 libc++abi1
+          sudo apt-get install -y libc++1 libc++abi1 libunwind-18
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
