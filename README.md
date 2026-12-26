@@ -78,41 +78,65 @@ Environment variables used by litehook, for example in your `.env` file in the s
 
 ## Webhook Documentation
 
-Webhook will be sent to webhook url with `POST` method, the server must return a `2xx` HTTP status code, otherwise the webhook will be retried 4 additional times with a 1 second interval. If all retries fail, the data is still stored in the database and webhook will be dropped.
+Every source delivers webhooks via `POST` using the same v1 JSON envelope. Your receiver must return a `2xx` HTTP status code; otherwise Litehook retries 4 additional times with exponential backoff (`1s`, `2s`, `4s`, `8s`). For scraped posts, data is persisted to SQLite before delivery so a dropped webhook won't re-trigger duplicates.
 
-Webhook request will include a `x-secret` header with the webhook secret from `WEBHOOK_SECRET` environment variable that **you should verify on server before trusting the payload**.
+### Headers
 
-Example of the webhook payload:
+| Header | Description |
+| --- | --- |
+| `x-secret` | Value of `WEBHOOK_SECRET` — **verify this on your server before trusting the payload** |
+| `x-event` | Event type (e.g. `message.created`, `user.status`) |
+| `x-delivery-id` | Unique UUID matching the envelope `id`, useful for deduplicating retries |
+
+### Envelope Format
 
 ```json
 {
-  "channel": {
-    "id": "str",
-    "name": "str",
-    "image": "https://...",
-    "counters": {
-      "subscribers": "1.2M",
-      "photos": "392",
-      "videos": "104",
-      "links": "39"
-    },
-    "description": "str"
+  "version": 1,
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "timestamp": "2026-12-26T17:25:10Z",
+  "source": {
+    "id": "tenku",
+    "kind": "telegram_client",
+    "platform": "telegram"
   },
-  "new_posts": [
-    {
-      "id": "channel_id/post_id",
-      "author": "str",
-      "text": "str",
-      "media": ["https://...", "https://..."],
-      "reactions": [
-        {
-          "emoji": "♥",
-          "count": "35"
-        }
-      ],
-      "views": "13.4K",
-      "date": "2026-03-04T12:00:00Z"
-    }
-  ]
+  "event": "message.created",
+  "data": { ... }
 }
 ```
+
+### Event Types
+
+- **`message.created`** — emitted for every new message/post (from both `telegram_scraper` and `telegram_client`; `channel` is included when available from the scraper):
+  ```json
+  {
+    "id": "channel_id/123",
+    "chat_id": "channel_id",
+    "message_id": "123",
+    "author": "Author",
+    "text": "Hello world",
+    "media": ["https://..."],
+    "reactions": [{ "emoji": "♥", "count": "35" }],
+    "views": "13.4K",
+    "date": "2026-03-04T12:00:00Z",
+    "channel": {
+      "id": "channel_id",
+      "name": "Channel Name",
+      "image": "https://...",
+      "counters": {
+        "subscribers": "1.2M",
+        "photos": "392",
+        "videos": "104",
+        "links": "39"
+      },
+      "description": "Channel bio"
+    }
+  }
+  ```
+- **`message.edited`** — `{ "chat_id", "message_id", "text", "media" }`
+- **`message.deleted`** — `{ "chat_id", "message_ids": [...], "is_permanent": true }`
+- **`user.status`** — `{ "user_id", "status": "online" | "offline" | "recently" | "last_week" | "last_month" | "empty", "expires"?, "was_online"? }`
+- **`user.profile`** — `{ "user_id", "changes": { "first_name"?, "last_name"?, "usernames"?, "profile_photo_id"?, "bio"?: { "old", "new" } } }`
+- **`chat.action`** — `{ "chat_id", "sender_id", "action" }`
+- **`chat.title`** — `{ "chat_id", "title" }`
+- **`chat.photo`** — `{ "chat_id", "photo_id" }`

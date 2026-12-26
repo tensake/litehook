@@ -1,19 +1,16 @@
 use anyhow::anyhow;
-use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
-use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::Event;
-use crate::sources::{create_client, fetch_url};
+use crate::sources::{SourceContext, create_client, fetch_url, run_poll_loop};
 
-use super::TelegramScraperConfig;
-use super::parser;
+use super::{KIND_SCRAPER, TelegramScraperConfig, parser};
 
 pub struct TelegramScraper {
-    pub cfg: Arc<RwLock<TelegramScraperConfig>>,
+    pub cfg: TelegramScraperConfig,
 
-    tx: mpsc::Sender<Event>,
+    ctx: SourceContext,
     client: RwLock<reqwest::Client>,
     shutdown: CancellationToken,
 }
@@ -22,80 +19,48 @@ impl TelegramScraper {
     pub async fn new(cfg: TelegramScraperConfig, tx: mpsc::Sender<Event>) -> anyhow::Result<Self> {
         tracing::info!("initializing listener {}", cfg.id);
         let client = create_client().await?;
-        Ok(Self {
-            cfg: Arc::new(RwLock::new(cfg)),
+        let ctx = SourceContext::new(
+            cfg.id.clone(),
+            KIND_SCRAPER,
+            "telegram",
+            cfg.webhook_url.clone(),
             tx,
+        );
+        Ok(Self {
+            cfg,
+            ctx,
             client: RwLock::new(client),
             shutdown: CancellationToken::new(),
         })
     }
 
     pub async fn run(&self) -> anyhow::Result<()> {
-        let mut failures: u32 = 0;
+        let interval: u32 = self.cfg.poll_interval.try_into().unwrap_or(600);
 
-        loop {
-            let channel_url = self.cfg.read().await.channel_url.clone();
-
-            match self.poll(&channel_url).await {
-                Ok(()) => {
-                    if failures > 0 {
-                        tracing::info!(
-                            "listener {} recovered after {} consecutive failures",
-                            self.cfg.read().await.id,
-                            failures
-                        );
-                    }
-                    failures = 0;
-                }
-                Err(e) => {
-                    failures += 1;
-                    if failures == 1 {
-                        tracing::warn!("poll failed for {}: {e}", self.cfg.read().await.id);
-                    }
-
-                    // Refresh the client for the next attempt.
-                    match create_client().await {
-                        Ok(client) => *self.client.write().await = client,
-                        Err(e) => tracing::warn!("failed to refresh client: {e}"),
-                    }
+        run_poll_loop(self.ctx.id(), &self.shutdown, interval, || async {
+            let res = self.poll(&self.cfg.channel_url).await;
+            if res.is_err() {
+                // Refresh HTTP client (and rotate proxy if configured) before retrying.
+                match create_client().await {
+                    Ok(client) => *self.client.write().await = client,
+                    Err(e) => tracing::warn!("failed to refresh client: {e}"),
                 }
             }
+            res
+        })
+        .await;
 
-            // Back off exponentially
-            let interval: u32 = self
-                .cfg
-                .read()
-                .await
-                .poll_interval
-                .try_into()
-                .unwrap_or(600)
-                .max(1);
-            let delay = if failures == 0 {
-                interval
-            } else {
-                (2u32).saturating_pow(failures.min(10)).min(interval).max(1)
-            };
-
-            tokio::select! {
-                // Shutdown handler
-                _ = self.shutdown.cancelled() => {
-                    self.stop().await?;
-                    return Ok(());
-                }
-                _ = sleep(Duration::from_secs(delay.into())) => {}
-            }
-        }
+        self.stop().await?;
+        Ok(())
     }
 
     pub async fn stop(&self) -> anyhow::Result<()> {
-        let id = self.cfg.read().await.id.clone();
-        tracing::info!("stopping listener with id {}", id);
+        tracing::info!("stopping listener with id {}", self.ctx.id());
         self.shutdown.cancel();
         Ok(())
     }
 
-    /// Poll URL, parses the channel info and posts,
-    /// stores state in database, and sends webhook notifications.
+    /// Poll URL, parse channel info and posts, and emit through [SourceContext].
     async fn poll(&self, url: &str) -> anyhow::Result<()> {
         let client = self.client.read().await;
         let html = fetch_url(&client, url).await?;
@@ -104,11 +69,7 @@ impl TelegramScraper {
             None => return Err(anyhow!("invalid channel: {}", url)),
         };
 
-        let webhook_url = self.cfg.read().await.webhook_url.clone();
-        self.tx
-            .send(Event::NewPosts(Box::new(page), webhook_url))
-            .await?;
-
+        self.ctx.emit_page(page).await?;
         Ok(())
     }
 }

@@ -1,11 +1,10 @@
-//! Some of this code is based on this example from tgt:
+//! This code is based on this example from tgt:
 //! https://github.com/FedericoBruzzone/tgt/blob/main/examples/telegram.rs
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
-use serde_json::{Value, json};
 use tdlib_rs::{
     enums::{
         AuthorizationState, Chat, ChatAction, ChatList, ChatTheme, ChatType, MessageContent,
@@ -16,8 +15,16 @@ use tdlib_rs::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use super::TelegramClientConfig;
-use crate::{events::Event, model::Post};
+use super::{KIND_CLIENT, TelegramClientConfig};
+use crate::{
+    events::Event,
+    model::{
+        ChatActionData, ChatPhotoData, ChatTitleData, FieldChange, MessageCreatedData,
+        MessageDeletedData, MessageEditedData, UserProfileChanges, UserProfileData, UserStatusData,
+        WebhookEvent, format_iso8601_utc,
+    },
+    sources::SourceContext,
+};
 
 type Content = (Option<String>, Option<Vec<String>>);
 
@@ -43,9 +50,7 @@ struct MonitorState {
 }
 
 struct DispatchContext {
-    label: String,
-    webhook_url: String,
-    tx: mpsc::Sender<Event>,
+    source_ctx: SourceContext,
     watched_chats: Arc<RwLock<HashSet<i64>>>,
     watched_users: Arc<RwLock<HashSet<i64>>>,
     enabled_events: HashSet<String>,
@@ -53,6 +58,10 @@ struct DispatchContext {
 }
 
 impl DispatchContext {
+    fn id(&self) -> &str {
+        self.source_ctx.id()
+    }
+
     fn event_enabled(&self, kind: &str) -> bool {
         self.enabled_events.contains(kind)
     }
@@ -78,14 +87,10 @@ impl DispatchContext {
         }
     }
 
-    fn send(&self, event: Event) {
-        if let Err(e) = self.tx.blocking_send(event) {
-            tracing::error!("telegram client {} failed to send event: {}", self.label, e);
+    fn emit(&self, event: WebhookEvent) {
+        if let Err(e) = self.source_ctx.emit_blocking(event) {
+            tracing::error!("telegram client {} failed to send event: {}", self.id(), e);
         }
-    }
-
-    fn send_raw(&self, payload: Value) {
-        self.send(Event::Raw(self.webhook_url.clone(), payload));
     }
 }
 
@@ -93,7 +98,7 @@ pub struct TelegramClient {
     pub cfg: TelegramClientConfig,
     pub client_id: i32,
 
-    tx: mpsc::Sender<Event>,
+    ctx: SourceContext,
     auth_rx: UnboundedReceiver<AuthorizationState>,
     auth_tx: UnboundedSender<AuthorizationState>,
 
@@ -105,10 +110,17 @@ impl TelegramClient {
         let client_id = tdlib_rs::create_client();
         let shutdown = CancellationToken::new();
         let (auth_tx, auth_rx) = mpsc::unbounded_channel();
+        let ctx = SourceContext::new(
+            cfg.id.clone(),
+            KIND_CLIENT,
+            "telegram",
+            cfg.webhook_url.clone(),
+            tx,
+        );
 
         Self {
             cfg,
-            tx,
+            ctx,
             auth_rx,
             auth_tx,
             client_id,
@@ -126,9 +138,7 @@ impl TelegramClient {
         let state = Arc::new(Mutex::new(MonitorState::default()));
 
         let ctx = DispatchContext {
-            label: self.cfg.id.clone(),
-            webhook_url: self.cfg.webhook_url.clone(),
-            tx: self.tx.clone(),
+            source_ctx: self.ctx.clone(),
             watched_chats: Arc::clone(&watched_chats),
             watched_users: Arc::clone(&watched_users),
             enabled_events,
@@ -155,11 +165,11 @@ impl TelegramClient {
             }
         });
 
+        if let Err(e) = functions::set_log_verbosity_level(0, self.client_id).await {
+            tracing::warn!("failed to set tdlib log verbosity: {}", e.message);
+        }
         self.send_tdlib_parameters().await?;
         self.handle_authorization_state().await?;
-        functions::set_log_verbosity_level(2, self.client_id)
-            .await
-            .unwrap();
 
         tracing::info!("telegram client {} authenticated", self.cfg.id);
         self.warmup_chats().await;
@@ -321,7 +331,7 @@ impl TelegramClient {
             if let Ok(User::User(user)) = functions::get_user(user_id, self.client_id).await
                 && let Ok(mut s) = state.lock()
             {
-                let (key, _) = user_status_payload(user_id, &user.status);
+                let (key, _) = user_status_data(user_id, &user.status);
                 s.user_statuses.entry(user_id).or_insert(key);
                 s.user_profiles
                     .entry(user_id)
@@ -374,15 +384,6 @@ impl TelegramClient {
         Ok(())
     }
 
-    async fn prompt_input(&self, prompt: &str) -> Option<String> {
-        let (ntf_tx, ntf_rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(Event::InputRequest(prompt.to_string(), ntf_tx))
-            .await
-            .ok()?;
-        ntf_rx.await.ok()
-    }
-
     async fn handle_authorization_state(&mut self) -> anyhow::Result<()> {
         while let Some(state) = self.auth_rx.recv().await {
             match state {
@@ -407,7 +408,7 @@ impl TelegramClient {
                         info.code_info.r#type,
                         info.code_info.phone_number
                     );
-                    while let Some(code) = self.prompt_input("Enter Telegram code:").await {
+                    while let Some(code) = self.ctx.prompt("Enter Telegram code:").await {
                         match functions::check_authentication_code(code, self.client_id).await {
                             Ok(_) => break,
                             Err(e) => tracing::error!("code error: {}", e.message),
@@ -415,7 +416,7 @@ impl TelegramClient {
                     }
                 }
                 AuthorizationState::WaitPassword(_) => {
-                    while let Some(pw) = self.prompt_input("Enter 2FA password:").await {
+                    while let Some(pw) = self.ctx.prompt("Enter 2FA password:").await {
                         match functions::check_authentication_password(pw, self.client_id).await {
                             Ok(_) => break,
                             Err(e) => tracing::error!("2fa error: {}", e.message),
@@ -456,7 +457,7 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
             if (!chat_match && !user_match) || (msg.is_outgoing && !msg.is_channel_post) {
                 tracing::debug!(
                     "telegram client {} skipping message {} from chat {} (outgoing={}, channel_post={})",
-                    ctx.label,
+                    ctx.id(),
                     msg.id,
                     msg.chat_id,
                     msg.is_outgoing,
@@ -466,14 +467,11 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
             }
             tracing::info!(
                 "telegram client {} forwarding message {} from chat {}",
-                ctx.label,
+                ctx.id(),
                 msg.id,
                 msg.chat_id
             );
-            ctx.send(Event::NewMessage(
-                ctx.webhook_url.clone(),
-                message_to_post(msg),
-            ));
+            ctx.emit(WebhookEvent::MessageCreated(message_to_created_data(msg)));
         }
 
         Update::MessageContent(u) => {
@@ -481,12 +479,11 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 return;
             }
             let (text, media) = extract_message_content(&u.new_content);
-            ctx.send_raw(json!({
-                "type": "message_edited",
-                "chat_id": u.chat_id.to_string(),
-                "message_id": u.message_id.to_string(),
-                "text": text,
-                "media": media,
+            ctx.emit(WebhookEvent::MessageEdited(MessageEditedData {
+                chat_id: u.chat_id.to_string(),
+                message_id: u.message_id.to_string(),
+                text,
+                media,
             }));
         }
 
@@ -494,12 +491,10 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
             if !ctx.event_enabled("deletes") || u.from_cache || !ctx.is_watched_chat(u.chat_id) {
                 return;
             }
-            let ids: Vec<String> = u.message_ids.iter().map(ToString::to_string).collect();
-            ctx.send_raw(json!({
-                "type": "message_deleted",
-                "chat_id": u.chat_id.to_string(),
-                "message_ids": ids,
-                "is_permanent": u.is_permanent,
+            ctx.emit(WebhookEvent::MessageDeleted(MessageDeletedData {
+                chat_id: u.chat_id.to_string(),
+                message_ids: u.message_ids.iter().map(ToString::to_string).collect(),
+                is_permanent: u.is_permanent,
             }));
         }
 
@@ -507,7 +502,7 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
             if !ctx.event_enabled("status") || !ctx.is_watched_user(u.user_id) {
                 return;
             }
-            let (key, payload) = user_status_payload(u.user_id, &u.status);
+            let (key, data) = user_status_data(u.user_id, &u.status);
             let changed = ctx
                 .state
                 .lock()
@@ -521,11 +516,11 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
             if changed {
                 tracing::info!(
                     "telegram client {} user {} status -> {}",
-                    ctx.label,
+                    ctx.id(),
                     u.user_id,
                     key
                 );
-                ctx.send_raw(payload);
+                ctx.emit(WebhookEvent::UserStatus(data));
             }
         }
 
@@ -553,10 +548,9 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                         }
                     });
             if let Some(changes) = changes {
-                ctx.send_raw(json!({
-                    "type": "user_profile",
-                    "user_id": u.user.id.to_string(),
-                    "changes": changes,
+                ctx.emit(WebhookEvent::UserProfile(UserProfileData {
+                    user_id: u.user.id.to_string(),
+                    changes,
                 }));
             }
         }
@@ -566,19 +560,21 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 return;
             }
             let new_bio = u.user_full_info.bio.and_then(|b| non_empty(&b.text));
-            let change = ctx.state.lock().ok().and_then(|mut s| {
+            let changes = ctx.state.lock().ok().and_then(|mut s| {
                 let entry = s.user_profiles.entry(u.user_id).or_default();
                 if entry.bio == new_bio {
                     return None;
                 }
-                let old_bio = std::mem::replace(&mut entry.bio, new_bio.clone());
-                Some(json!({ "bio": { "old": old_bio, "new": new_bio } }))
+                let old = std::mem::replace(&mut entry.bio, new_bio.clone());
+                Some(UserProfileChanges {
+                    bio: Some(FieldChange { old, new: new_bio }),
+                    ..Default::default()
+                })
             });
-            if let Some(changes) = change {
-                ctx.send_raw(json!({
-                    "type": "user_profile",
-                    "user_id": u.user_id.to_string(),
-                    "changes": changes,
+            if let Some(changes) = changes {
+                ctx.emit(WebhookEvent::UserProfile(UserProfileData {
+                    user_id: u.user_id.to_string(),
+                    changes,
                 }));
             }
         }
@@ -590,11 +586,10 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
             if !ctx.is_watched_chat(u.chat_id) && !ctx.is_watched_sender(&u.sender_id) {
                 return;
             }
-            ctx.send_raw(json!({
-                "type": "chat_action",
-                "chat_id": u.chat_id.to_string(),
-                "sender_id": format_sender(&u.sender_id),
-                "action": serde_tag(&u.action),
+            ctx.emit(WebhookEvent::ChatAction(ChatActionData {
+                chat_id: u.chat_id.to_string(),
+                sender_id: format_sender(&u.sender_id),
+                action: serde_tag(&u.action),
             }));
         }
 
@@ -613,10 +608,9 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 )
                 .unwrap_or(false);
             if changed {
-                ctx.send_raw(json!({
-                    "type": "chat_title",
-                    "chat_id": u.chat_id.to_string(),
-                    "title": u.title,
+                ctx.emit(WebhookEvent::ChatTitle(ChatTitleData {
+                    chat_id: u.chat_id.to_string(),
+                    title: u.title,
                 }));
             }
         }
@@ -637,10 +631,9 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 )
                 .unwrap_or(false);
             if changed {
-                ctx.send_raw(json!({
-                    "type": "chat_photo",
-                    "chat_id": u.chat_id.to_string(),
-                    "photo_id": new_photo,
+                ctx.emit(WebhookEvent::ChatPhoto(ChatPhotoData {
+                    chat_id: u.chat_id.to_string(),
+                    photo_id: new_photo,
                 }));
             }
         }
@@ -724,66 +717,56 @@ fn user_snapshot(user: &types::User) -> UserSnapshot {
     }
 }
 
-fn diff_user_profile(prev: &UserSnapshot, next: &UserSnapshot) -> Option<Value> {
-    let mut changes = serde_json::Map::new();
-    if prev.first_name != next.first_name {
-        changes.insert(
-            "first_name".into(),
-            json!({ "old": prev.first_name, "new": next.first_name }),
-        );
-    }
-    if prev.last_name != next.last_name {
-        changes.insert(
-            "last_name".into(),
-            json!({ "old": prev.last_name, "new": next.last_name }),
-        );
-    }
-    if prev.usernames != next.usernames {
-        changes.insert(
-            "usernames".into(),
-            json!({ "old": prev.usernames, "new": next.usernames }),
-        );
-    }
-    if prev.profile_photo_id != next.profile_photo_id {
-        changes.insert(
-            "profile_photo_id".into(),
-            json!({
-                "old": prev.profile_photo_id.map(|id| id.to_string()),
-                "new": next.profile_photo_id.map(|id| id.to_string()),
-            }),
-        );
-    }
-    (!changes.is_empty()).then_some(Value::Object(changes))
+fn diff_user_profile(prev: &UserSnapshot, next: &UserSnapshot) -> Option<UserProfileChanges> {
+    let changes = UserProfileChanges {
+        first_name: (prev.first_name != next.first_name).then(|| FieldChange {
+            old: prev.first_name.clone(),
+            new: next.first_name.clone(),
+        }),
+        last_name: (prev.last_name != next.last_name).then(|| FieldChange {
+            old: prev.last_name.clone(),
+            new: next.last_name.clone(),
+        }),
+        usernames: (prev.usernames != next.usernames).then(|| FieldChange {
+            old: prev.usernames.clone(),
+            new: next.usernames.clone(),
+        }),
+        profile_photo_id: (prev.profile_photo_id != next.profile_photo_id).then(|| FieldChange {
+            old: prev.profile_photo_id.map(|id| id.to_string()),
+            new: next.profile_photo_id.map(|id| id.to_string()),
+        }),
+        bio: None,
+    };
+    (!changes.is_empty()).then_some(changes)
 }
 
-fn user_status_payload(user_id: i64, status: &UserStatus) -> (String, Value) {
+fn user_status_data(user_id: i64, status: &UserStatus) -> (String, UserStatusData) {
     let uid = user_id.to_string();
-    match status {
+    let (key, expires, was_online) = match status {
         UserStatus::Online(s) => (
-            "online".into(),
-            json!({ "type": "user_status", "user_id": uid, "status": "online", "expires": s.expires }),
+            "online",
+            (s.expires > 0).then(|| format_iso8601_utc(i64::from(s.expires))),
+            None,
         ),
         UserStatus::Offline(s) => (
-            "offline".into(),
-            json!({ "type": "user_status", "user_id": uid, "status": "offline", "was_online": s.was_online }),
+            "offline",
+            None,
+            (s.was_online > 0).then(|| format_iso8601_utc(i64::from(s.was_online))),
         ),
-        UserStatus::Recently(_) => (
-            "recently".into(),
-            json!({ "type": "user_status", "user_id": uid, "status": "recently" }),
-        ),
-        UserStatus::LastWeek(_) => (
-            "last_week".into(),
-            json!({ "type": "user_status", "user_id": uid, "status": "last_week" }),
-        ),
-        UserStatus::LastMonth(_) => (
-            "last_month".into(),
-            json!({ "type": "user_status", "user_id": uid, "status": "last_month" }),
-        ),
-        UserStatus::Empty => (
-            "empty".into(),
-            json!({ "type": "user_status", "user_id": uid, "status": "empty" }),
-        ),
-    }
+        UserStatus::Recently(_) => ("recently", None, None),
+        UserStatus::LastWeek(_) => ("last_week", None, None),
+        UserStatus::LastMonth(_) => ("last_month", None, None),
+        UserStatus::Empty => ("empty", None, None),
+    };
+    (
+        key.to_string(),
+        UserStatusData {
+            user_id: uid,
+            status: key.to_string(),
+            expires,
+            was_online,
+        },
+    )
 }
 
 fn chat_photo_id(photo: &Option<types::ChatPhotoInfo>) -> Option<String> {
@@ -866,14 +849,26 @@ fn serde_tag(value: &impl Serialize) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn message_to_post(msg: &types::Message) -> Post {
+fn message_to_created_data(msg: &types::Message) -> MessageCreatedData {
     let (text, media) = extract_message_content(&msg.content);
-    Post {
-        id: msg.chat_id.to_string(),
+    let views = msg
+        .interaction_info
+        .as_ref()
+        .filter(|i| i.view_count > 0)
+        .map(|i| i.view_count.to_string());
+    let date = (msg.date > 0).then(|| format_iso8601_utc(i64::from(msg.date)));
+
+    MessageCreatedData {
+        id: format!("{}/{}", msg.chat_id, msg.id),
+        chat_id: msg.chat_id.to_string(),
+        message_id: msg.id.to_string(),
         author: Some(format_sender(&msg.sender_id)),
         text,
         media,
-        ..Default::default()
+        reactions: None,
+        views,
+        date,
+        channel: None,
     }
 }
 
