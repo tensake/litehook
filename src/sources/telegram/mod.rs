@@ -40,8 +40,14 @@ pub struct TelegramClientConfig {
     pub phone_number: String,
     pub webhook_url: String,
 
-    #[serde(deserialize_with = "deserialize_items")]
+    #[serde(default, deserialize_with = "deserialize_items")]
     pub channel_ids: Vec<String>,
+
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub watch_user_ids: Vec<String>,
+
+    #[serde(default, deserialize_with = "deserialize_items")]
+    pub watch_events: Vec<String>,
 }
 
 /// Representation of Telegram channel

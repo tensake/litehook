@@ -1,12 +1,15 @@
-//! This code is based on this example from tgt:
+//! Some of this code is based on this example from tgt:
 //! https://github.com/FedericoBruzzone/tgt/blob/main/examples/telegram.rs
 
-use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 
+use serde::Serialize;
+use serde_json::{Value, json};
 use tdlib_rs::{
     enums::{
-        AuthorizationState, Chat, ChatTheme, MessageContent, MessageSender, PaidMedia, Update,
+        AuthorizationState, Chat, ChatAction, ChatList, ChatTheme, ChatType, MessageContent,
+        MessageSender, PaidMedia, Update, User, UserFullInfo, UserStatus,
     },
     functions, types,
 };
@@ -17,6 +20,74 @@ use super::TelegramClientConfig;
 use crate::{events::Event, model::Post};
 
 type Content = (Option<String>, Option<Vec<String>>);
+
+const DEFAULT_EVENTS: &[&str] = &[
+    "messages", "edits", "deletes", "status", "profile", "actions", "chat",
+];
+
+#[derive(Default)]
+struct UserSnapshot {
+    first_name: String,
+    last_name: String,
+    usernames: Vec<String>,
+    profile_photo_id: Option<i64>,
+    bio: Option<String>,
+}
+
+#[derive(Default)]
+struct MonitorState {
+    user_statuses: HashMap<i64, String>,
+    user_profiles: HashMap<i64, UserSnapshot>,
+    chat_titles: HashMap<i64, String>,
+    chat_photos: HashMap<i64, Option<String>>,
+}
+
+struct DispatchContext {
+    label: String,
+    webhook_url: String,
+    tx: mpsc::Sender<Event>,
+    watched_chats: Arc<RwLock<HashSet<i64>>>,
+    watched_users: Arc<RwLock<HashSet<i64>>>,
+    enabled_events: HashSet<String>,
+    state: Arc<Mutex<MonitorState>>,
+}
+
+impl DispatchContext {
+    fn event_enabled(&self, kind: &str) -> bool {
+        self.enabled_events.contains(kind)
+    }
+
+    fn is_watched_chat(&self, chat_id: i64) -> bool {
+        self.watched_chats
+            .read()
+            .map(|ids| ids.contains(&chat_id))
+            .unwrap_or(false)
+    }
+
+    fn is_watched_user(&self, user_id: i64) -> bool {
+        self.watched_users
+            .read()
+            .map(|ids| ids.contains(&user_id))
+            .unwrap_or(false)
+    }
+
+    fn is_watched_sender(&self, sender: &MessageSender) -> bool {
+        match sender {
+            MessageSender::User(u) => self.is_watched_user(u.user_id),
+            MessageSender::Chat(_) => false,
+        }
+    }
+
+    fn send(&self, event: Event) {
+        if let Err(e) = self.tx.blocking_send(event) {
+            tracing::error!("telegram client {} failed to send event: {}", self.label, e);
+        }
+    }
+
+    fn send_raw(&self, payload: Value) {
+        self.send(Event::Raw(self.webhook_url.clone(), payload));
+    }
+}
 
 pub struct TelegramClient {
     pub cfg: TelegramClientConfig,
@@ -49,20 +120,20 @@ impl TelegramClient {
         let auth_tx = self.auth_tx.clone();
         let shutdown = self.shutdown.clone();
         let client_id = self.client_id;
-        let client_label = self.cfg.id.clone();
-        let tx = self.tx.clone();
-        let webhook_url = self.cfg.webhook_url.clone();
-        let resolved_chats = Arc::new(RwLock::new(
-            self.cfg
-                .channel_ids
-                .iter()
-                .filter_map(|raw| match parse_channel_target(raw) {
-                    Some(ChannelTarget::ChatId(id)) => Some(id),
-                    _ => None,
-                })
-                .collect(),
-        ));
-        let watched_chats = Arc::clone(&resolved_chats);
+        let watched_chats = Arc::new(RwLock::new(parse_numeric_ids(&self.cfg.channel_ids)));
+        let watched_users = Arc::new(RwLock::new(parse_numeric_ids(&self.cfg.watch_user_ids)));
+        let enabled_events = parse_enabled_events(&self.cfg.watch_events);
+        let state = Arc::new(Mutex::new(MonitorState::default()));
+
+        let ctx = DispatchContext {
+            label: self.cfg.id.clone(),
+            webhook_url: self.cfg.webhook_url.clone(),
+            tx: self.tx.clone(),
+            watched_chats: Arc::clone(&watched_chats),
+            watched_users: Arc::clone(&watched_users),
+            enabled_events,
+            state: Arc::clone(&state),
+        };
 
         // Spawn blocking because TDLib's tdlib_rs::receive() is a blocking function.
         tokio::task::spawn_blocking(move || {
@@ -78,44 +149,7 @@ impl TelegramClient {
                         Update::AuthorizationState(u) => {
                             let _ = auth_tx.send(u.authorization_state);
                         }
-                        Update::NewMessage(u) => {
-                            let msg = &u.message;
-                            let is_watched = watched_chats
-                                .read()
-                                .map(|ids| should_process_message(msg, &ids))
-                                .unwrap_or(false);
-
-                            if !is_watched {
-                                tracing::debug!(
-                                    "telegram client {} skipping message {} from chat {} (outgoing={}, channel_post={})",
-                                    client_label,
-                                    msg.id,
-                                    msg.chat_id,
-                                    msg.is_outgoing,
-                                    msg.is_channel_post
-                                );
-                                continue;
-                            }
-
-                            tracing::info!(
-                                "telegram client {} forwarding message {} from chat {}",
-                                client_label,
-                                msg.id,
-                                msg.chat_id
-                            );
-
-                            let post = message_to_post(msg);
-                            if let Err(e) =
-                                tx.blocking_send(Event::NewMessage(webhook_url.clone(), post))
-                            {
-                                tracing::error!(
-                                    "telegram client {} failed to send event: {}",
-                                    client_label,
-                                    e
-                                );
-                            }
-                        }
-                        _ => {}
+                        other => handle_update(other, &ctx),
                     }
                 }
             }
@@ -128,27 +162,52 @@ impl TelegramClient {
             .unwrap();
 
         tracing::info!("telegram client {} authenticated", self.cfg.id);
-        self.resolve_and_open_channels(&resolved_chats).await;
+        self.warmup_chats().await;
+        self.resolve_and_open_channels(&watched_chats, &state).await;
+        self.resolve_users(&watched_users, &state).await;
         Ok(())
     }
 
-    async fn resolve_and_open_channels(&self, resolved_chats: &Arc<RwLock<HashSet<i64>>>) {
+    async fn warmup_chats(&self) {
+        // Populate TDLib's local chat cache so private groups resolve reliably by ID.
+        for list in [ChatList::Main, ChatList::Archive] {
+            if let Err(e) = functions::load_chats(Some(list), 100, self.client_id).await
+                && e.code != 404
+            {
+                tracing::debug!(
+                    "telegram client {} load_chats returned {}: {}",
+                    self.cfg.id,
+                    e.code,
+                    e.message
+                );
+            }
+        }
+    }
+
+    async fn resolve_and_open_channels(
+        &self,
+        watched_chats: &Arc<RwLock<HashSet<i64>>>,
+        state: &Arc<Mutex<MonitorState>>,
+    ) {
         for raw in &self.cfg.channel_ids {
-            let chat_id = match parse_channel_target(raw) {
+            let chat = match parse_channel_target(raw) {
                 Some(ChannelTarget::ChatId(id)) => {
-                    if let Err(e) = functions::get_chat(id, self.client_id).await {
-                        tracing::warn!(
-                            "telegram client {} failed to load chat '{}': {}",
-                            self.cfg.id,
-                            raw,
-                            e.message
-                        );
+                    match functions::get_chat(id, self.client_id).await {
+                        Ok(Chat::Chat(chat)) => Some((id, Some(chat))),
+                        Err(e) => {
+                            tracing::warn!(
+                                "telegram client {} failed to load chat '{}': {}",
+                                self.cfg.id,
+                                raw,
+                                e.message
+                            );
+                            Some((id, None))
+                        }
                     }
-                    Some(id)
                 }
                 Some(ChannelTarget::Username(username)) => {
                     match functions::search_public_chat(username.clone(), self.client_id).await {
-                        Ok(Chat::Chat(chat)) => Some(chat.id),
+                        Ok(Chat::Chat(chat)) => Some((chat.id, Some(chat))),
                         Err(e) => {
                             tracing::warn!(
                                 "telegram client {} failed to resolve '{}' (username '{}'): {}",
@@ -171,12 +230,20 @@ impl TelegramClient {
                 }
             };
 
-            let Some(chat_id) = chat_id else {
+            let Some((chat_id, chat_info)) = chat else {
                 continue;
             };
 
-            if let Ok(mut ids) = resolved_chats.write() {
+            if let Ok(mut ids) = watched_chats.write() {
                 ids.insert(chat_id);
+            }
+            if let Some(info) = chat_info
+                && let Ok(mut s) = state.lock()
+            {
+                s.chat_titles.entry(chat_id).or_insert(info.title);
+                s.chat_photos
+                    .entry(chat_id)
+                    .or_insert_with(|| chat_photo_id(&info.photo));
             }
 
             if let Err(e) = functions::open_chat(chat_id, self.client_id).await {
@@ -189,12 +256,91 @@ impl TelegramClient {
                 );
             } else {
                 tracing::info!(
-                    "telegram client {} watching '{}' as chat_id {}",
+                    "telegram client {} watching chat '{}' as chat_id {}",
                     self.cfg.id,
                     raw,
                     chat_id
                 );
             }
+        }
+    }
+
+    async fn resolve_users(
+        &self,
+        watched_users: &Arc<RwLock<HashSet<i64>>>,
+        state: &Arc<Mutex<MonitorState>>,
+    ) {
+        for raw in &self.cfg.watch_user_ids {
+            let user_id = match parse_channel_target(raw) {
+                Some(ChannelTarget::ChatId(id)) => Some(id),
+                Some(ChannelTarget::Username(username)) => {
+                    match functions::search_public_chat(username.clone(), self.client_id).await {
+                        Ok(Chat::Chat(chat)) => match chat.r#type {
+                            ChatType::Private(p) => Some(p.user_id),
+                            _ => {
+                                tracing::warn!(
+                                    "telegram client {} '{}' resolved to a non-user chat ({})",
+                                    self.cfg.id,
+                                    raw,
+                                    chat.id
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                "telegram client {} failed to resolve user '{}' (username '{}'): {}",
+                                self.cfg.id,
+                                raw,
+                                username,
+                                e.message
+                            );
+                            None
+                        }
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        "telegram client {} ignoring invalid user target '{}'",
+                        self.cfg.id,
+                        raw
+                    );
+                    None
+                }
+            };
+
+            let Some(user_id) = user_id else {
+                continue;
+            };
+
+            if let Ok(mut ids) = watched_users.write() {
+                ids.insert(user_id);
+            }
+
+            // Seed initial user status/profile/bio so only subsequent changes fire webhooks.
+            if let Ok(User::User(user)) = functions::get_user(user_id, self.client_id).await
+                && let Ok(mut s) = state.lock()
+            {
+                let (key, _) = user_status_payload(user_id, &user.status);
+                s.user_statuses.entry(user_id).or_insert(key);
+                s.user_profiles
+                    .entry(user_id)
+                    .or_insert_with(|| user_snapshot(&user));
+            }
+            if let Ok(UserFullInfo::UserFullInfo(info)) =
+                functions::get_user_full_info(user_id, self.client_id).await
+                && let Ok(mut s) = state.lock()
+            {
+                let bio = info.bio.and_then(|b| non_empty(&b.text));
+                s.user_profiles.entry(user_id).or_default().bio = bio;
+            }
+
+            tracing::info!(
+                "telegram client {} watching user '{}' as user_id {}",
+                self.cfg.id,
+                raw,
+                user_id
+            );
         }
     }
 
@@ -298,6 +444,211 @@ impl TelegramClient {
     }
 }
 
+fn handle_update(update: Update, ctx: &DispatchContext) {
+    match update {
+        Update::NewMessage(u) => {
+            if !ctx.event_enabled("messages") {
+                return;
+            }
+            let msg = &u.message;
+            let chat_match = ctx.is_watched_chat(msg.chat_id);
+            let user_match = ctx.is_watched_sender(&msg.sender_id);
+            if (!chat_match && !user_match) || (msg.is_outgoing && !msg.is_channel_post) {
+                tracing::debug!(
+                    "telegram client {} skipping message {} from chat {} (outgoing={}, channel_post={})",
+                    ctx.label,
+                    msg.id,
+                    msg.chat_id,
+                    msg.is_outgoing,
+                    msg.is_channel_post
+                );
+                return;
+            }
+            tracing::info!(
+                "telegram client {} forwarding message {} from chat {}",
+                ctx.label,
+                msg.id,
+                msg.chat_id
+            );
+            ctx.send(Event::NewMessage(
+                ctx.webhook_url.clone(),
+                message_to_post(msg),
+            ));
+        }
+
+        Update::MessageContent(u) => {
+            if !ctx.event_enabled("edits") || !ctx.is_watched_chat(u.chat_id) {
+                return;
+            }
+            let (text, media) = extract_message_content(&u.new_content);
+            ctx.send_raw(json!({
+                "type": "message_edited",
+                "chat_id": u.chat_id.to_string(),
+                "message_id": u.message_id.to_string(),
+                "text": text,
+                "media": media,
+            }));
+        }
+
+        Update::DeleteMessages(u) => {
+            if !ctx.event_enabled("deletes") || u.from_cache || !ctx.is_watched_chat(u.chat_id) {
+                return;
+            }
+            let ids: Vec<String> = u.message_ids.iter().map(ToString::to_string).collect();
+            ctx.send_raw(json!({
+                "type": "message_deleted",
+                "chat_id": u.chat_id.to_string(),
+                "message_ids": ids,
+                "is_permanent": u.is_permanent,
+            }));
+        }
+
+        Update::UserStatus(u) => {
+            if !ctx.event_enabled("status") || !ctx.is_watched_user(u.user_id) {
+                return;
+            }
+            let (key, payload) = user_status_payload(u.user_id, &u.status);
+            let changed = ctx
+                .state
+                .lock()
+                .map(
+                    |mut s| match s.user_statuses.insert(u.user_id, key.clone()) {
+                        Some(prev) => prev != key,
+                        None => false,
+                    },
+                )
+                .unwrap_or(false);
+            if changed {
+                tracing::info!(
+                    "telegram client {} user {} status -> {}",
+                    ctx.label,
+                    u.user_id,
+                    key
+                );
+                ctx.send_raw(payload);
+            }
+        }
+
+        Update::User(u) => {
+            if !ctx.event_enabled("profile") || !ctx.is_watched_user(u.user.id) {
+                return;
+            }
+            let next = user_snapshot(&u.user);
+            let changes =
+                ctx.state
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| match s.user_profiles.get_mut(&u.user.id) {
+                        Some(prev) => {
+                            let diff = diff_user_profile(prev, &next);
+                            prev.first_name = next.first_name;
+                            prev.last_name = next.last_name;
+                            prev.usernames = next.usernames;
+                            prev.profile_photo_id = next.profile_photo_id;
+                            diff
+                        }
+                        None => {
+                            s.user_profiles.insert(u.user.id, next);
+                            None
+                        }
+                    });
+            if let Some(changes) = changes {
+                ctx.send_raw(json!({
+                    "type": "user_profile",
+                    "user_id": u.user.id.to_string(),
+                    "changes": changes,
+                }));
+            }
+        }
+
+        Update::UserFullInfo(u) => {
+            if !ctx.event_enabled("profile") || !ctx.is_watched_user(u.user_id) {
+                return;
+            }
+            let new_bio = u.user_full_info.bio.and_then(|b| non_empty(&b.text));
+            let change = ctx.state.lock().ok().and_then(|mut s| {
+                let entry = s.user_profiles.entry(u.user_id).or_default();
+                if entry.bio == new_bio {
+                    return None;
+                }
+                let old_bio = std::mem::replace(&mut entry.bio, new_bio.clone());
+                Some(json!({ "bio": { "old": old_bio, "new": new_bio } }))
+            });
+            if let Some(changes) = change {
+                ctx.send_raw(json!({
+                    "type": "user_profile",
+                    "user_id": u.user_id.to_string(),
+                    "changes": changes,
+                }));
+            }
+        }
+
+        Update::ChatAction(u) => {
+            if !ctx.event_enabled("actions") || matches!(u.action, ChatAction::Cancel) {
+                return;
+            }
+            if !ctx.is_watched_chat(u.chat_id) && !ctx.is_watched_sender(&u.sender_id) {
+                return;
+            }
+            ctx.send_raw(json!({
+                "type": "chat_action",
+                "chat_id": u.chat_id.to_string(),
+                "sender_id": format_sender(&u.sender_id),
+                "action": serde_tag(&u.action),
+            }));
+        }
+
+        Update::ChatTitle(u) => {
+            if !ctx.event_enabled("chat") || !ctx.is_watched_chat(u.chat_id) {
+                return;
+            }
+            let changed = ctx
+                .state
+                .lock()
+                .map(
+                    |mut s| match s.chat_titles.insert(u.chat_id, u.title.clone()) {
+                        Some(prev) => prev != u.title,
+                        None => false,
+                    },
+                )
+                .unwrap_or(false);
+            if changed {
+                ctx.send_raw(json!({
+                    "type": "chat_title",
+                    "chat_id": u.chat_id.to_string(),
+                    "title": u.title,
+                }));
+            }
+        }
+
+        Update::ChatPhoto(u) => {
+            if !ctx.event_enabled("chat") || !ctx.is_watched_chat(u.chat_id) {
+                return;
+            }
+            let new_photo = chat_photo_id(&u.photo);
+            let changed = ctx
+                .state
+                .lock()
+                .map(
+                    |mut s| match s.chat_photos.insert(u.chat_id, new_photo.clone()) {
+                        Some(prev) => prev != new_photo,
+                        None => false,
+                    },
+                )
+                .unwrap_or(false);
+            if changed {
+                ctx.send_raw(json!({
+                    "type": "chat_photo",
+                    "chat_id": u.chat_id.to_string(),
+                    "photo_id": new_photo,
+                }));
+            }
+        }
+
+        _ => {}
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ChannelTarget {
     ChatId(i64),
@@ -319,7 +670,14 @@ fn parse_channel_target(raw: &str) -> Option<ChannelTarget> {
         .or_else(|| trimmed.strip_prefix("t.me/"))
         .unwrap_or(trimmed);
 
-    if stripped.starts_with("c/") || stripped.starts_with('+') {
+    if let Some(rest) = stripped.strip_prefix("c/") {
+        let id = rest.split(['/', '?']).next()?.parse::<i64>().ok()?;
+        return (id > 0)
+            .then(|| format!("-100{id}").parse::<i64>().ok())
+            .flatten()
+            .map(ChannelTarget::ChatId);
+    }
+    if stripped.starts_with('+') {
         return None;
     }
 
@@ -334,8 +692,102 @@ fn parse_channel_target(raw: &str) -> Option<ChannelTarget> {
     (!username.is_empty()).then(|| ChannelTarget::Username(username.to_string()))
 }
 
-fn should_process_message(msg: &types::Message, resolved_chat_ids: &HashSet<i64>) -> bool {
-    resolved_chat_ids.contains(&msg.chat_id) && !(msg.is_outgoing && !msg.is_channel_post)
+fn parse_numeric_ids(entries: &[String]) -> HashSet<i64> {
+    entries
+        .iter()
+        .filter_map(|raw| match parse_channel_target(raw) {
+            Some(ChannelTarget::ChatId(id)) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_enabled_events(entries: &[String]) -> HashSet<String> {
+    if entries.is_empty() {
+        DEFAULT_EVENTS.iter().map(|s| s.to_string()).collect()
+    } else {
+        entries.iter().map(|s| s.to_ascii_lowercase()).collect()
+    }
+}
+
+fn user_snapshot(user: &types::User) -> UserSnapshot {
+    UserSnapshot {
+        first_name: user.first_name.clone(),
+        last_name: user.last_name.clone(),
+        usernames: user
+            .usernames
+            .as_ref()
+            .map(|u| u.active_usernames.clone())
+            .unwrap_or_default(),
+        profile_photo_id: user.profile_photo.as_ref().map(|p| p.id),
+        bio: None,
+    }
+}
+
+fn diff_user_profile(prev: &UserSnapshot, next: &UserSnapshot) -> Option<Value> {
+    let mut changes = serde_json::Map::new();
+    if prev.first_name != next.first_name {
+        changes.insert(
+            "first_name".into(),
+            json!({ "old": prev.first_name, "new": next.first_name }),
+        );
+    }
+    if prev.last_name != next.last_name {
+        changes.insert(
+            "last_name".into(),
+            json!({ "old": prev.last_name, "new": next.last_name }),
+        );
+    }
+    if prev.usernames != next.usernames {
+        changes.insert(
+            "usernames".into(),
+            json!({ "old": prev.usernames, "new": next.usernames }),
+        );
+    }
+    if prev.profile_photo_id != next.profile_photo_id {
+        changes.insert(
+            "profile_photo_id".into(),
+            json!({
+                "old": prev.profile_photo_id.map(|id| id.to_string()),
+                "new": next.profile_photo_id.map(|id| id.to_string()),
+            }),
+        );
+    }
+    (!changes.is_empty()).then_some(Value::Object(changes))
+}
+
+fn user_status_payload(user_id: i64, status: &UserStatus) -> (String, Value) {
+    let uid = user_id.to_string();
+    match status {
+        UserStatus::Online(s) => (
+            "online".into(),
+            json!({ "type": "user_status", "user_id": uid, "status": "online", "expires": s.expires }),
+        ),
+        UserStatus::Offline(s) => (
+            "offline".into(),
+            json!({ "type": "user_status", "user_id": uid, "status": "offline", "was_online": s.was_online }),
+        ),
+        UserStatus::Recently(_) => (
+            "recently".into(),
+            json!({ "type": "user_status", "user_id": uid, "status": "recently" }),
+        ),
+        UserStatus::LastWeek(_) => (
+            "last_week".into(),
+            json!({ "type": "user_status", "user_id": uid, "status": "last_week" }),
+        ),
+        UserStatus::LastMonth(_) => (
+            "last_month".into(),
+            json!({ "type": "user_status", "user_id": uid, "status": "last_month" }),
+        ),
+        UserStatus::Empty => (
+            "empty".into(),
+            json!({ "type": "user_status", "user_id": uid, "status": "empty" }),
+        ),
+    }
+}
+
+fn chat_photo_id(photo: &Option<types::ChatPhotoInfo>) -> Option<String> {
+    photo.as_ref().map(|p| p.big.id.to_string())
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -407,12 +859,11 @@ fn format_sender(sender: &MessageSender) -> String {
     }
 }
 
-fn generic_content(content: &MessageContent) -> Content {
-    let tag = serde_json::to_value(content)
+fn serde_tag(value: &impl Serialize) -> String {
+    serde_json::to_value(value)
         .ok()
         .and_then(|v| v.get("@type").and_then(|t| t.as_str()).map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string());
-    text_only(format!("[{tag}]"))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn message_to_post(msg: &types::Message) -> Post {
@@ -573,6 +1024,6 @@ fn extract_message_content(content: &MessageContent) -> Content {
         MessageCustomServiceAction(m) => text_only(m.text.clone()),
 
         // Generic fallback for all remaining service/gift/payment/bot messages
-        other => generic_content(other),
+        other => text_only(format!("[{}]", serde_tag(other))),
     }
 }

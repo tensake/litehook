@@ -12,6 +12,7 @@ use crate::model::{Channel, Notification, NtfMap, Page, Post, WebhookPayload};
 pub enum Event {
     NewPosts(Box<Page>, String),
     NewMessage(String, Post),
+    Raw(String, serde_json::Value),
     Notification(String),
     InputRequest(String, oneshot::Sender<String>),
 }
@@ -59,6 +60,9 @@ impl EventHandler {
         match event {
             Event::NewPosts(page, cfg) => self.handle_new_posts(&page, &cfg).await?,
             Event::NewMessage(url, post) => self.handle_new_post(&url, &post).await?,
+            Event::Raw(url, payload) => {
+                self.send_webhook_raw_retry(&url, &payload, 5).await?;
+            }
             Event::Notification(id) => self.handle_notification(&id, None).await?,
             Event::InputRequest(msg, tx) => self.handle_notification(&msg, Some(tx)).await?,
         }
