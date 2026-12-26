@@ -1,13 +1,8 @@
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use sqlx::types::Json;
-use tokio::sync::{Mutex, oneshot};
-
-pub type NtfMap = Arc<Mutex<HashMap<String, (Notification, Option<oneshot::Sender<String>>)>>>;
 
 pub const WEBHOOK_VERSION: u8 = 1;
 
@@ -289,12 +284,40 @@ pub struct Page {
     pub posts: Vec<Post>,
 }
 
-/// Notification for the web api
-#[derive(Serialize, Clone)]
-pub struct Notification {
+/// Saved account stored in SQLite (used by sources like `telegram_client`).
+#[derive(FromRow, Clone, Debug)]
+pub struct Account {
     pub id: String,
-    pub text: String,
-    pub input: bool,
+    pub platform: String,
+    pub label: String,
+    pub phone_number: String,
+    pub api_id: i32,
+    pub api_hash: String,
+    pub created_at: String,
+}
+
+/// Public account view returned by the HTTP API (omits `api_hash`).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AccountInfo {
+    pub id: String,
+    pub platform: String,
+    pub label: String,
+    pub phone_number: String,
+    pub api_id: i32,
+    pub created_at: String,
+}
+
+impl From<Account> for AccountInfo {
+    fn from(acc: Account) -> Self {
+        Self {
+            id: acc.id,
+            platform: acc.platform,
+            label: acc.label,
+            phone_number: acc.phone_number,
+            api_id: acc.api_id,
+            created_at: acc.created_at,
+        }
+    }
 }
 
 /// Health check result

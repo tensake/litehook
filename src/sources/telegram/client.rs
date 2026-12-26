@@ -1,21 +1,22 @@
 //! This code is based on this example from tgt:
 //! https://github.com/FedericoBruzzone/tgt/blob/main/examples/telegram.rs
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 use tdlib_rs::{
     enums::{
-        AuthorizationState, Chat, ChatAction, ChatList, ChatTheme, ChatType, MessageContent,
-        MessageSender, PaidMedia, Update, User, UserFullInfo, UserStatus,
+        Chat, ChatAction, ChatList, ChatTheme, ChatType, MessageContent, MessageSender, PaidMedia,
+        Update, User, UserFullInfo, UserStatus,
     },
     functions, types,
 };
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{KIND_CLIENT, TelegramClientConfig};
+use super::model::{ChannelTarget, MonitorState, TelegramClientConfig, UserSnapshot};
+use super::{KIND_CLIENT, hub};
 use crate::{
     events::Event,
     model::{
@@ -31,23 +32,6 @@ type Content = (Option<String>, Option<Vec<String>>);
 const DEFAULT_EVENTS: &[&str] = &[
     "messages", "edits", "deletes", "status", "profile", "actions", "chat",
 ];
-
-#[derive(Default)]
-struct UserSnapshot {
-    first_name: String,
-    last_name: String,
-    usernames: Vec<String>,
-    profile_photo_id: Option<i64>,
-    bio: Option<String>,
-}
-
-#[derive(Default)]
-struct MonitorState {
-    user_statuses: HashMap<i64, String>,
-    user_profiles: HashMap<i64, UserSnapshot>,
-    chat_titles: HashMap<i64, String>,
-    chat_photos: HashMap<i64, Option<String>>,
-}
 
 struct DispatchContext {
     source_ctx: SourceContext,
@@ -87,8 +71,8 @@ impl DispatchContext {
         }
     }
 
-    fn emit(&self, event: WebhookEvent) {
-        if let Err(e) = self.source_ctx.emit_blocking(event) {
+    async fn emit(&self, event: WebhookEvent) {
+        if let Err(e) = self.source_ctx.emit(event).await {
             tracing::error!("telegram client {} failed to send event: {}", self.id(), e);
         }
     }
@@ -96,20 +80,14 @@ impl DispatchContext {
 
 pub struct TelegramClient {
     pub cfg: TelegramClientConfig,
-    pub client_id: i32,
 
     ctx: SourceContext,
-    auth_rx: UnboundedReceiver<AuthorizationState>,
-    auth_tx: UnboundedSender<AuthorizationState>,
-
     shutdown: CancellationToken,
 }
 
 impl TelegramClient {
     pub fn new(cfg: TelegramClientConfig, tx: mpsc::Sender<Event>) -> Self {
-        let client_id = tdlib_rs::create_client();
         let shutdown = CancellationToken::new();
-        let (auth_tx, auth_rx) = mpsc::unbounded_channel();
         let ctx = SourceContext::new(
             cfg.id.clone(),
             KIND_CLIENT,
@@ -118,20 +96,12 @@ impl TelegramClient {
             tx,
         );
 
-        Self {
-            cfg,
-            ctx,
-            auth_rx,
-            auth_tx,
-            client_id,
-            shutdown,
-        }
+        Self { cfg, ctx, shutdown }
     }
 
-    pub async fn run(&mut self) -> anyhow::Result<()> {
-        let auth_tx = self.auth_tx.clone();
-        let shutdown = self.shutdown.clone();
-        let client_id = self.client_id;
+    pub async fn run(&self) -> anyhow::Result<()> {
+        let client_id = hub::ensure_account_client(&self.cfg.account_id).await?;
+
         let watched_chats = Arc::new(RwLock::new(parse_numeric_ids(&self.cfg.channel_ids)));
         let watched_users = Arc::new(RwLock::new(parse_numeric_ids(&self.cfg.watch_user_ids)));
         let enabled_events = parse_enabled_events(&self.cfg.watch_events);
@@ -145,43 +115,38 @@ impl TelegramClient {
             state: Arc::clone(&state),
         };
 
-        // Spawn blocking because TDLib's tdlib_rs::receive() is a blocking function.
-        tokio::task::spawn_blocking(move || {
+        let mut sub = hub::subscribe(client_id);
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
             loop {
-                if shutdown.is_cancelled() {
-                    break;
-                }
-                if let Some((update, id)) = tdlib_rs::receive() {
-                    if id != client_id {
-                        continue;
-                    }
-                    match update {
-                        Update::AuthorizationState(u) => {
-                            let _ = auth_tx.send(u.authorization_state);
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    update = sub.rx.recv() => {
+                        match update {
+                            Some(u) => handle_update(u, &ctx).await,
+                            None => break,
                         }
-                        other => handle_update(other, &ctx),
                     }
                 }
             }
         });
 
-        if let Err(e) = functions::set_log_verbosity_level(0, self.client_id).await {
-            tracing::warn!("failed to set tdlib log verbosity: {}", e.message);
-        }
-        self.send_tdlib_parameters().await?;
-        self.handle_authorization_state().await?;
-
-        tracing::info!("telegram client {} authenticated", self.cfg.id);
-        self.warmup_chats().await;
-        self.resolve_and_open_channels(&watched_chats, &state).await;
-        self.resolve_users(&watched_users, &state).await;
+        tracing::info!(
+            "telegram client {} ready (client_id={})",
+            self.cfg.id,
+            client_id
+        );
+        self.warmup_chats(client_id).await;
+        self.resolve_and_open_channels(client_id, &watched_chats, &state)
+            .await;
+        self.resolve_users(client_id, &watched_users, &state).await;
         Ok(())
     }
 
-    async fn warmup_chats(&self) {
+    async fn warmup_chats(&self, client_id: i32) {
         // Populate TDLib's local chat cache so private groups resolve reliably by ID.
         for list in [ChatList::Main, ChatList::Archive] {
-            if let Err(e) = functions::load_chats(Some(list), 100, self.client_id).await
+            if let Err(e) = functions::load_chats(Some(list), 100, client_id).await
                 && e.code != 404
             {
                 tracing::debug!(
@@ -196,27 +161,26 @@ impl TelegramClient {
 
     async fn resolve_and_open_channels(
         &self,
+        client_id: i32,
         watched_chats: &Arc<RwLock<HashSet<i64>>>,
         state: &Arc<Mutex<MonitorState>>,
     ) {
         for raw in &self.cfg.channel_ids {
             let chat = match parse_channel_target(raw) {
-                Some(ChannelTarget::ChatId(id)) => {
-                    match functions::get_chat(id, self.client_id).await {
-                        Ok(Chat::Chat(chat)) => Some((id, Some(chat))),
-                        Err(e) => {
-                            tracing::warn!(
-                                "telegram client {} failed to load chat '{}': {}",
-                                self.cfg.id,
-                                raw,
-                                e.message
-                            );
-                            Some((id, None))
-                        }
+                Some(ChannelTarget::ChatId(id)) => match functions::get_chat(id, client_id).await {
+                    Ok(Chat::Chat(chat)) => Some((id, Some(chat))),
+                    Err(e) => {
+                        tracing::warn!(
+                            "telegram client {} failed to load chat '{}': {}",
+                            self.cfg.id,
+                            raw,
+                            e.message
+                        );
+                        Some((id, None))
                     }
-                }
+                },
                 Some(ChannelTarget::Username(username)) => {
-                    match functions::search_public_chat(username.clone(), self.client_id).await {
+                    match functions::search_public_chat(username.clone(), client_id).await {
                         Ok(Chat::Chat(chat)) => Some((chat.id, Some(chat))),
                         Err(e) => {
                             tracing::warn!(
@@ -256,7 +220,7 @@ impl TelegramClient {
                     .or_insert_with(|| chat_photo_id(&info.photo));
             }
 
-            if let Err(e) = functions::open_chat(chat_id, self.client_id).await {
+            if let Err(e) = functions::open_chat(chat_id, client_id).await {
                 tracing::warn!(
                     "telegram client {} failed to open chat {} ('{}'): {}",
                     self.cfg.id,
@@ -277,6 +241,7 @@ impl TelegramClient {
 
     async fn resolve_users(
         &self,
+        client_id: i32,
         watched_users: &Arc<RwLock<HashSet<i64>>>,
         state: &Arc<Mutex<MonitorState>>,
     ) {
@@ -284,7 +249,7 @@ impl TelegramClient {
             let user_id = match parse_channel_target(raw) {
                 Some(ChannelTarget::ChatId(id)) => Some(id),
                 Some(ChannelTarget::Username(username)) => {
-                    match functions::search_public_chat(username.clone(), self.client_id).await {
+                    match functions::search_public_chat(username.clone(), client_id).await {
                         Ok(Chat::Chat(chat)) => match chat.r#type {
                             ChatType::Private(p) => Some(p.user_id),
                             _ => {
@@ -328,7 +293,7 @@ impl TelegramClient {
             }
 
             // Seed initial user status/profile/bio so only subsequent changes fire webhooks.
-            if let Ok(User::User(user)) = functions::get_user(user_id, self.client_id).await
+            if let Ok(User::User(user)) = functions::get_user(user_id, client_id).await
                 && let Ok(mut s) = state.lock()
             {
                 let (key, _) = user_status_data(user_id, &user.status);
@@ -338,7 +303,7 @@ impl TelegramClient {
                     .or_insert_with(|| user_snapshot(&user));
             }
             if let Ok(UserFullInfo::UserFullInfo(info)) =
-                functions::get_user_full_info(user_id, self.client_id).await
+                functions::get_user_full_info(user_id, client_id).await
                 && let Ok(mut s) = state.lock()
             {
                 let bio = info.bio.and_then(|b| non_empty(&b.text));
@@ -354,98 +319,14 @@ impl TelegramClient {
         }
     }
 
-    async fn send_tdlib_parameters(&self) -> anyhow::Result<()> {
-        let db_dir = format!("data/td/{}/db", self.cfg.id);
-        let files_dir = format!("data/td/{}/files", self.cfg.id);
-
-        tokio::fs::create_dir_all(&db_dir).await?;
-        tokio::fs::create_dir_all(&files_dir).await?;
-
-        functions::set_tdlib_parameters(
-            false,
-            db_dir,
-            files_dir,
-            String::new(),
-            true,
-            true,
-            true,
-            false,
-            self.cfg.api_id,
-            self.cfg.api_hash.clone(),
-            "en".to_string(),
-            "Litehook Telegram Client".to_string(),
-            String::new(),
-            "1.0".to_string(),
-            self.client_id,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("set_tdlib_parameters failed: {}", e.message))?;
-
-        Ok(())
-    }
-
-    async fn handle_authorization_state(&mut self) -> anyhow::Result<()> {
-        while let Some(state) = self.auth_rx.recv().await {
-            match state {
-                AuthorizationState::WaitPhoneNumber => {
-                    tracing::info!("sending phone number");
-                    loop {
-                        match functions::set_authentication_phone_number(
-                            self.cfg.phone_number.clone(),
-                            None,
-                            self.client_id,
-                        )
-                        .await
-                        {
-                            Ok(_) => break,
-                            Err(e) => tracing::error!("phone error: {}", e.message),
-                        }
-                    }
-                }
-                AuthorizationState::WaitCode(info) => {
-                    tracing::info!(
-                        "code sent via {:?} to {}",
-                        info.code_info.r#type,
-                        info.code_info.phone_number
-                    );
-                    while let Some(code) = self.ctx.prompt("Enter Telegram code:").await {
-                        match functions::check_authentication_code(code, self.client_id).await {
-                            Ok(_) => break,
-                            Err(e) => tracing::error!("code error: {}", e.message),
-                        }
-                    }
-                }
-                AuthorizationState::WaitPassword(_) => {
-                    while let Some(pw) = self.ctx.prompt("Enter 2FA password:").await {
-                        match functions::check_authentication_password(pw, self.client_id).await {
-                            Ok(_) => break,
-                            Err(e) => tracing::error!("2fa error: {}", e.message),
-                        }
-                    }
-                }
-                AuthorizationState::Ready => break,
-                AuthorizationState::Closed => {
-                    self.shutdown.cancel();
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        Ok(())
-    }
-
-    pub async fn stop(&mut self) -> anyhow::Result<()> {
+    pub async fn stop(&self) -> anyhow::Result<()> {
         tracing::info!("stopping client {}", self.cfg.id);
         self.shutdown.cancel();
-        functions::close(self.client_id)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
         Ok(())
     }
 }
 
-fn handle_update(update: Update, ctx: &DispatchContext) {
+async fn handle_update(update: Update, ctx: &DispatchContext) {
     match update {
         Update::NewMessage(u) => {
             if !ctx.event_enabled("messages") {
@@ -471,7 +352,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 msg.id,
                 msg.chat_id
             );
-            ctx.emit(WebhookEvent::MessageCreated(message_to_created_data(msg)));
+            ctx.emit(WebhookEvent::MessageCreated(message_to_created_data(msg)))
+                .await;
         }
 
         Update::MessageContent(u) => {
@@ -484,7 +366,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 message_id: u.message_id.to_string(),
                 text,
                 media,
-            }));
+            }))
+            .await;
         }
 
         Update::DeleteMessages(u) => {
@@ -495,7 +378,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 chat_id: u.chat_id.to_string(),
                 message_ids: u.message_ids.iter().map(ToString::to_string).collect(),
                 is_permanent: u.is_permanent,
-            }));
+            }))
+            .await;
         }
 
         Update::UserStatus(u) => {
@@ -520,7 +404,7 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                     u.user_id,
                     key
                 );
-                ctx.emit(WebhookEvent::UserStatus(data));
+                ctx.emit(WebhookEvent::UserStatus(data)).await;
             }
         }
 
@@ -551,7 +435,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 ctx.emit(WebhookEvent::UserProfile(UserProfileData {
                     user_id: u.user.id.to_string(),
                     changes,
-                }));
+                }))
+                .await;
             }
         }
 
@@ -575,7 +460,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 ctx.emit(WebhookEvent::UserProfile(UserProfileData {
                     user_id: u.user_id.to_string(),
                     changes,
-                }));
+                }))
+                .await;
             }
         }
 
@@ -590,7 +476,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 chat_id: u.chat_id.to_string(),
                 sender_id: format_sender(&u.sender_id),
                 action: serde_tag(&u.action),
-            }));
+            }))
+            .await;
         }
 
         Update::ChatTitle(u) => {
@@ -611,7 +498,8 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 ctx.emit(WebhookEvent::ChatTitle(ChatTitleData {
                     chat_id: u.chat_id.to_string(),
                     title: u.title,
-                }));
+                }))
+                .await;
             }
         }
 
@@ -634,18 +522,13 @@ fn handle_update(update: Update, ctx: &DispatchContext) {
                 ctx.emit(WebhookEvent::ChatPhoto(ChatPhotoData {
                     chat_id: u.chat_id.to_string(),
                     photo_id: new_photo,
-                }));
+                }))
+                .await;
             }
         }
 
         _ => {}
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ChannelTarget {
-    ChatId(i64),
-    Username(String),
 }
 
 fn parse_channel_target(raw: &str) -> Option<ChannelTarget> {

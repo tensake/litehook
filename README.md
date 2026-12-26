@@ -50,6 +50,7 @@ Litehook works by scraping public telegram channels at a set interval, which doe
 
 - [Rust](https://rust-lang.org/tools/install/) version 1.93.0 or higher
 - [Cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html) version 1.93.0 or higher
+- [Node.js](https://nodejs.org/) version 22 or higher (you can also use Bun instead)
 - **Libraries**: libssl3, libstdc++6, libc++1, glibc >= 2.38
 
 > [!TIP]
@@ -57,7 +58,13 @@ Litehook works by scraping public telegram channels at a set interval, which doe
 
 ### Build and run with
 
+First build the web dashboard, then run Litehook:
+
 ```bash
+cd web
+npm ci
+npm run build
+cd ..
 cargo run --release
 ```
 

@@ -1,61 +1,29 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
 use crate::events::Event;
 use crate::sources::registry::SourceRegistration;
-use crate::sources::{Source, SourceConfig, deserialize_items};
+use crate::sources::{Source, SourceConfig};
 
 use self::client::TelegramClient;
 use self::scraper::TelegramScraper;
 
 pub mod client;
+pub mod hub;
+pub mod model;
 pub mod parser;
 pub mod scraper;
+
+pub use model::{
+    AuthCodeRequest, AuthPasswordRequest, AuthStepResponse, StartAuthRequest, TelegramClientConfig,
+    TelegramScraperConfig,
+};
 
 pub const KIND_SCRAPER: &str = "telegram_scraper";
 pub const KIND_CLIENT: &str = "telegram_client";
 
 pub enum TelegramSourceKind {
     Scraper(TelegramScraper),
-    Client(Mutex<TelegramClient>),
-}
-
-/// Config for Telegram scraper
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct TelegramScraperConfig {
-    pub id: String,
-    pub channel_url: String,
-    pub poll_interval: i64,
-    pub webhook_url: String,
-}
-
-/// Config for Telegram client
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct TelegramClientConfig {
-    pub id: String,
-    pub api_id: i32,
-    pub api_hash: String,
-    pub phone_number: String,
-    pub webhook_url: String,
-
-    #[serde(default, deserialize_with = "deserialize_items")]
-    pub channel_ids: Vec<String>,
-
-    #[serde(default, deserialize_with = "deserialize_items")]
-    pub watch_user_ids: Vec<String>,
-
-    #[serde(default, deserialize_with = "deserialize_items")]
-    pub watch_events: Vec<String>,
-}
-
-/// Representation of Telegram channel
-/// For specifying channels in client
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct TelegramChannelConfig {
-    pub id: i64,
-    pub webhook_url: String,
+    Client(TelegramClient),
 }
 
 /// Telegram source
@@ -75,7 +43,7 @@ impl TelegramSource {
             }
             KIND_CLIENT => {
                 let client_cfg: TelegramClientConfig = serde_json::from_value(cfg.raw.clone())?;
-                TelegramSourceKind::Client(Mutex::new(TelegramClient::new(client_cfg, tx)))
+                TelegramSourceKind::Client(TelegramClient::new(client_cfg, tx))
             }
             other => anyhow::bail!("unknown telegram kind: {other}"),
         };
@@ -93,21 +61,17 @@ impl Source for TelegramSource {
         &self.id
     }
 
-    fn name(&self) -> &'static str {
-        "telegram"
-    }
-
     async fn run(&self) -> anyhow::Result<()> {
         match &self.kind {
             TelegramSourceKind::Scraper(scraper) => scraper.run().await,
-            TelegramSourceKind::Client(client) => client.lock().await.run().await,
+            TelegramSourceKind::Client(client) => client.run().await,
         }
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
         match &self.kind {
             TelegramSourceKind::Scraper(scraper) => scraper.stop().await,
-            TelegramSourceKind::Client(client) => client.lock().await.stop().await,
+            TelegramSourceKind::Client(client) => client.stop().await,
         }
     }
 }

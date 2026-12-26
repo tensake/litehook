@@ -1,7 +1,7 @@
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::types::Json;
 
-use crate::model::{Post, PostRow};
+use crate::model::{Account, Post, PostRow};
 use crate::sources::SourceConfig;
 
 /// SQLite database
@@ -62,7 +62,28 @@ impl Db {
             "CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY,
                 kind TEXT,
-                raw TEXT
+                raw TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Migrate existing databases created before the `enabled` column existed.
+        let _ = sqlx::query("ALTER TABLE sources ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+            .execute(&pool)
+            .await;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                label TEXT NOT NULL,
+                phone_number TEXT NOT NULL,
+                api_id INTEGER NOT NULL,
+                api_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
             )",
         )
         .execute(&pool)
@@ -108,12 +129,13 @@ impl Db {
     pub async fn insert_source(&self, cfg: &SourceConfig) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO sources
-            (id, kind, raw)
-            VALUES (?, ?, ?)",
+            (id, kind, raw, enabled)
+            VALUES (?, ?, ?, ?)",
         )
         .bind(&cfg.id)
         .bind(&cfg.kind)
         .bind(&cfg.raw)
+        .bind(cfg.enabled)
         .execute(&self.pool)
         .await?;
 
@@ -122,7 +144,7 @@ impl Db {
 
     pub async fn get_source(&self, id: &str) -> anyhow::Result<Option<SourceConfig>> {
         let row: Option<SourceConfig> = sqlx::query_as(
-            "SELECT id, kind, raw
+            "SELECT id, kind, raw, enabled
             FROM sources WHERE id = ?",
         )
         .bind(id)
@@ -134,7 +156,7 @@ impl Db {
 
     pub async fn get_all_sources(&self) -> anyhow::Result<Vec<SourceConfig>> {
         let rows: Vec<SourceConfig> = sqlx::query_as(
-            "SELECT id, kind, raw
+            "SELECT id, kind, raw, enabled
             FROM sources",
         )
         .fetch_all(&self.pool)
@@ -143,8 +165,69 @@ impl Db {
         Ok(rows)
     }
 
+    pub async fn set_source_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
+        sqlx::query("UPDATE sources SET enabled = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
     pub async fn delete_source(&self, id: &str) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM sources WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn insert_account(&self, account: &Account) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO accounts
+            (id, platform, label, phone_number, api_id, api_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&account.id)
+        .bind(&account.platform)
+        .bind(&account.label)
+        .bind(&account.phone_number)
+        .bind(account.api_id)
+        .bind(&account.api_hash)
+        .bind(&account.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn get_account(&self, id: &str) -> anyhow::Result<Option<Account>> {
+        let row: Option<Account> = sqlx::query_as(
+            "SELECT id, platform, label, phone_number, api_id, api_hash, created_at
+            FROM accounts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row)
+    }
+
+    pub async fn get_all_accounts(&self) -> anyhow::Result<Vec<Account>> {
+        let rows: Vec<Account> = sqlx::query_as(
+            "SELECT id, platform, label, phone_number, api_id, api_hash, created_at
+            FROM accounts ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
+    pub async fn delete_account(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM accounts WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;

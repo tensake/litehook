@@ -3,7 +3,7 @@ use std::future::Future;
 use rand::prelude::IndexedRandom;
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::FromRow;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -14,11 +14,17 @@ use crate::model::{Page, WebhookEnvelope, WebhookEvent, WebhookSource};
 pub mod registry;
 pub mod telegram;
 
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct SourceConfig {
     pub id: String,
     pub kind: String,
     pub raw: serde_json::Value,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +32,7 @@ pub struct SourceInfo {
     pub id: String,
     pub kind: String,
     pub raw: serde_json::Value,
+    pub enabled: bool,
     pub active: bool,
 }
 
@@ -35,6 +42,7 @@ impl From<SourceConfig> for SourceInfo {
             id: cfg.id,
             kind: cfg.kind,
             raw: cfg.raw,
+            enabled: cfg.enabled,
             active: false,
         }
     }
@@ -46,9 +54,6 @@ pub trait Source: Send + Sync {
     /// Get the id of the source
     fn id(&self) -> &str;
 
-    /// Source Name
-    fn name(&self) -> &'static str;
-
     /// Run the source
     async fn run(&self) -> anyhow::Result<()>;
 
@@ -58,8 +63,7 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// Shared context passed to sources for emitting standardized webhook events,
-/// sending dashboard notifications, and requesting interactive user input.
+/// Shared context passed to sources for emitting standardized webhook events.
 #[derive(Clone, Debug)]
 pub struct SourceContext {
     source: WebhookSource,
@@ -90,10 +94,6 @@ impl SourceContext {
         &self.source.id
     }
 
-    pub fn source(&self) -> &WebhookSource {
-        &self.source
-    }
-
     /// Emit a single standardized webhook event asynchronously.
     pub async fn emit(&self, event: WebhookEvent) -> anyhow::Result<()> {
         let envelope = WebhookEnvelope::new(self.source.clone(), event);
@@ -103,16 +103,6 @@ impl SourceContext {
                 envelope: Box::new(envelope),
             })
             .await?;
-        Ok(())
-    }
-
-    /// Emit a single standardized webhook event from a blocking thread (e.g. TDLib).
-    pub fn emit_blocking(&self, event: WebhookEvent) -> anyhow::Result<()> {
-        let envelope = WebhookEnvelope::new(self.source.clone(), event);
-        self.tx.blocking_send(Event::Webhook {
-            webhook_url: self.webhook_url.clone(),
-            envelope: Box::new(envelope),
-        })?;
         Ok(())
     }
 
@@ -127,22 +117,6 @@ impl SourceContext {
             })
             .await?;
         Ok(())
-    }
-
-    /// Send an informational notification to the web dashboard.
-    pub async fn notify(&self, message: impl Into<String>) -> anyhow::Result<()> {
-        self.tx.send(Event::Notification(message.into())).await?;
-        Ok(())
-    }
-
-    /// Request interactive text input from the web dashboard (e.g. auth codes / 2FA).
-    pub async fn prompt(&self, message: impl Into<String>) -> Option<String> {
-        let (ntf_tx, ntf_rx) = oneshot::channel();
-        self.tx
-            .send(Event::InputRequest(message.into(), ntf_tx))
-            .await
-            .ok()?;
-        ntf_rx.await.ok()
     }
 }
 
@@ -231,29 +205,6 @@ pub async fn create_client() -> anyhow::Result<reqwest::Client> {
 /// Helper for fetching URL
 pub async fn fetch_url(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
     Ok(client.get(url).send().await?.text().await?)
-}
-
-/// Helper for deserializing channels separated by commas.
-///
-/// Outputs urls of channels, like this: https://t.me/s/channel
-pub fn deserialize_channels_url<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let items = deserialize_items(deserializer)?;
-
-    let channels = items
-        .into_iter()
-        .map(|s| {
-            if s.starts_with("https://") {
-                s.to_string()
-            } else {
-                format!("https://t.me/s/{}", s)
-            }
-        })
-        .collect();
-
-    Ok(channels)
 }
 
 /// Helper for deserializing items separated by commas.

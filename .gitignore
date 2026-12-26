@@ -27,3 +27,7 @@ config.toml
 # Data and DB files
 data
 db
+
+# Web frontend
+web/node_modules
+web/dist

@@ -6,6 +6,7 @@ use config::EnvConfig;
 use events::{Event, EventHandler};
 
 use crate::sources::registry;
+use crate::sources::telegram::{AuthStepResponse, StartAuthRequest, hub};
 use crate::sources::{Source, SourceConfig, SourceInfo};
 
 pub mod api;
@@ -20,7 +21,6 @@ pub struct Server {
     pub shutdown: CancellationToken,
 
     sources: Mutex<HashMap<String, Arc<Box<dyn Source + Send>>>>,
-    ntf: model::NtfMap,
     db: db::Db,
 
     cmd_tx: mpsc::Sender<SourceCmd>,
@@ -45,12 +45,12 @@ impl Server {
         let (event_tx, event_rx) = mpsc::channel(100);
 
         let db = db::Db::new(&env.db_path).await?;
+        hub::init_db(db.clone());
         config::init_env(env);
 
         Ok(Self {
             shutdown: CancellationToken::new(),
             sources: Mutex::new(HashMap::new()),
-            ntf: Arc::new(Mutex::new(HashMap::new())),
             db,
             cmd_tx,
             cmd_rx: Mutex::new(Some(cmd_rx)),
@@ -68,12 +68,14 @@ impl Server {
             .await
             .take()
             .expect("event receiver already taken");
-        let event_handler = EventHandler::new(event_rx, self.db.clone(), self.ntf.clone());
+        let event_handler = EventHandler::new(event_rx, self.db.clone(), self.shutdown.clone());
         tokio::spawn(async move { event_handler.run().await });
 
-        // Load sources from db
+        // Load enabled sources from db
         for cfg in self.db.get_all_sources().await? {
-            self.spawn_source(&cfg).await;
+            if cfg.enabled {
+                self.spawn_source(&cfg).await;
+            }
         }
 
         // Command loop
@@ -106,7 +108,9 @@ impl Server {
     /// Send a command to create a [Source].
     pub async fn add_source(&self, cfg: &SourceConfig) -> anyhow::Result<()> {
         self.db.insert_source(cfg).await?;
-        self.cmd_tx.send(SourceCmd::Add(cfg.clone())).await?;
+        if cfg.enabled {
+            self.cmd_tx.send(SourceCmd::Add(cfg.clone())).await?;
+        }
 
         Ok(())
     }
@@ -125,20 +129,82 @@ impl Server {
 
     /// Update [Source] with a new [SourceConfig] and [EnvConfig].
     pub async fn update_source(&self, cfg: &SourceConfig) -> anyhow::Result<()> {
-        let source = self
-            .sources
-            .lock()
-            .await
-            .get(&cfg.id)
-            .ok_or(anyhow::anyhow!("source not found"))?
-            .clone();
+        if self.db.get_source(&cfg.id).await?.is_none() {
+            anyhow::bail!("source not found");
+        }
 
-        self.shutdown_source(source.id()).await;
-        self.spawn_source(cfg).await;
-
+        if self.check_source_running(&cfg.id).await {
+            self.shutdown_source(&cfg.id).await;
+        }
         self.db.insert_source(cfg).await?;
+        if cfg.enabled {
+            self.spawn_source(cfg).await;
+        }
 
         Ok(())
+    }
+
+    /// Enable or disable an existing [Source] and start/stop it immediately.
+    pub async fn set_source_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
+        let mut cfg = self
+            .db
+            .get_source(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("source not found"))?;
+
+        cfg.enabled = enabled;
+        self.db.set_source_enabled(id, enabled).await?;
+
+        if enabled {
+            if !self.check_source_running(id).await {
+                self.spawn_source(&cfg).await;
+            }
+        } else if self.check_source_running(id).await {
+            self.shutdown_source(id).await;
+        }
+
+        Ok(())
+    }
+
+    pub async fn get_all_accounts(&self) -> anyhow::Result<Vec<model::AccountInfo>> {
+        Ok(self
+            .db
+            .get_all_accounts()
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn start_account_auth(
+        &self,
+        req: StartAuthRequest,
+    ) -> anyhow::Result<AuthStepResponse> {
+        hub::start_auth(&self.db, req).await
+    }
+
+    pub async fn submit_account_code(
+        &self,
+        session_id: &str,
+        code: String,
+    ) -> anyhow::Result<AuthStepResponse> {
+        hub::submit_code(&self.db, session_id, code).await
+    }
+
+    pub async fn submit_account_password(
+        &self,
+        session_id: &str,
+        password: String,
+    ) -> anyhow::Result<AuthStepResponse> {
+        hub::submit_password(&self.db, session_id, password).await
+    }
+
+    pub async fn cancel_account_auth(&self, session_id: &str) {
+        hub::cancel_auth(session_id).await;
+    }
+
+    pub async fn remove_account(&self, id: &str) -> anyhow::Result<()> {
+        hub::remove_account(&self.db, id).await
     }
 
     /// Get all source types from registry
@@ -191,33 +257,6 @@ impl Server {
         Ok(sources)
     }
 
-    /// Get all notifications stored on [Server].
-    pub async fn get_notifications(&self) -> Vec<model::Notification> {
-        self.ntf
-            .lock()
-            .await
-            .values()
-            .map(|(n, _)| n.clone())
-            .collect()
-    }
-
-    /// Reply to a [model::Notification].
-    pub async fn reply_notification(&self, id: &str, value: &str) -> anyhow::Result<()> {
-        let mut ntf = self.ntf.lock().await;
-
-        // Remove notification
-        let (_, tx) = ntf
-            .remove(id)
-            .ok_or_else(|| anyhow::anyhow!("notification not found: {id}"))?;
-
-        // Send reply
-        if let Some(tx) = tx {
-            tx.send(value.to_string()).ok();
-        }
-
-        Ok(())
-    }
-
     /// Get the health of the [Server].
     pub async fn health(&self) -> anyhow::Result<model::Health> {
         let sources = self.sources.lock().await;
@@ -239,6 +278,7 @@ impl Server {
         for s in sources {
             self.shutdown_source(s.id()).await;
         }
+        hub::close_all_shared_clients().await;
     }
 
     async fn spawn_source(&self, cfg: &SourceConfig) {

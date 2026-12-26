@@ -1,13 +1,11 @@
 use reqwest::Client;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::config;
 use crate::db::Db;
-use crate::model::{
-    MessageCreatedData, Notification, NtfMap, Page, WebhookEnvelope, WebhookEvent, WebhookSource,
-};
+use crate::model::{MessageCreatedData, Page, WebhookEnvelope, WebhookEvent, WebhookSource};
 
 const MAX_WEBHOOK_RETRIES: u64 = 5;
 
@@ -23,20 +21,17 @@ pub enum Event {
         webhook_url: String,
         envelope: Box<WebhookEnvelope>,
     },
-    Notification(String),
-    InputRequest(String, oneshot::Sender<String>),
 }
 
 pub struct EventHandler {
     rx: mpsc::Receiver<Event>,
     db: Db,
-    ntf: NtfMap,
     client: Client,
     shutdown: CancellationToken,
 }
 
 impl EventHandler {
-    pub fn new(rx: mpsc::Receiver<Event>, db: Db, ntf: NtfMap) -> Self {
+    pub fn new(rx: mpsc::Receiver<Event>, db: Db, shutdown: CancellationToken) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -44,9 +39,8 @@ impl EventHandler {
         Self {
             rx,
             db,
-            ntf,
             client,
-            shutdown: CancellationToken::new(),
+            shutdown,
         }
     }
 
@@ -80,28 +74,7 @@ impl EventHandler {
                 self.send_webhook_retry(&webhook_url, &envelope, MAX_WEBHOOK_RETRIES)
                     .await?;
             }
-            Event::Notification(id) => self.handle_notification(&id, None).await?,
-            Event::InputRequest(msg, tx) => self.handle_notification(&msg, Some(tx)).await?,
         }
-
-        Ok(())
-    }
-
-    pub async fn handle_notification(
-        &self,
-        msg: &str,
-        tx: Option<oneshot::Sender<String>>,
-    ) -> anyhow::Result<()> {
-        let id = uuid::Uuid::new_v4().to_string();
-        tracing::info!("sent new notification: {}", id);
-        let ntf = Notification {
-            id: id.clone(),
-            text: msg.to_string(),
-            input: tx.is_some(),
-        };
-
-        // Insert notification
-        self.ntf.lock().await.insert(id, (ntf, tx));
 
         Ok(())
     }
@@ -201,10 +174,5 @@ impl EventHandler {
         }
 
         Err(anyhow::anyhow!("webhook failed"))
-    }
-
-    pub async fn stop(mut self) {
-        self.shutdown.cancel();
-        self.rx.close();
     }
 }

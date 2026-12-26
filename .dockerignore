@@ -1,3 +1,11 @@
 target
 **/*.rs.bk
 *.lock
+.env
+config.toml
+data
+db
+web/node_modules
+web/dist
+web/data
+

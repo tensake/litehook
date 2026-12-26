@@ -8,15 +8,17 @@ use axum::{
 use axum_embed::ServeEmbed;
 
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::EnvConfig;
-use crate::model::{Health, Notification};
+use crate::model::{AccountInfo, Health};
+use crate::sources::telegram::{AuthCodeRequest, AuthPasswordRequest, StartAuthRequest};
 use crate::sources::{SourceConfig, SourceInfo};
 
 #[derive(RustEmbed, Clone)]
-#[folder = "static/"]
+#[folder = "web/dist/"]
 struct Assets;
 
 /// # Web API and dashboard for managing [Server] sources.
@@ -27,18 +29,24 @@ struct Assets;
 ///
 /// | Method | Path | Handler |
 /// |--------|------|---------|
+/// | `GET` | `/sources/types` | [get_source_types] |
 /// | `GET` | `/sources` | [get_all_sources] |
 /// | `POST` | `/sources` | [add_source] |
 /// | `GET` | `/sources/{id}` | [get_source] |
 /// | `PUT` | `/sources/{id}` | [update_source] |
+/// | `PUT` | `/sources/{id}/enabled` | [set_source_enabled] |
 /// | `DELETE` | `/sources/{id}` | [remove_source] |
 ///
-/// ### Notifications
+/// ### Accounts
 ///
 /// | Method | Path | Handler |
 /// |--------|------|---------|
-/// | `GET` | `/notifications` | [get_notifications] |
-/// | `POST` | `/notification/{id}` | [reply_notification] |
+/// | `GET` | `/accounts` | [get_all_accounts] |
+/// | `DELETE` | `/accounts/{id}` | [remove_account] |
+/// | `POST` | `/accounts/auth/start` | [start_account_auth] |
+/// | `POST` | `/accounts/auth/{session_id}/code` | [submit_account_code] |
+/// | `POST` | `/accounts/auth/{session_id}/password` | [submit_account_password] |
+/// | `DELETE` | `/accounts/auth/{session_id}` | [cancel_account_auth] |
 ///
 /// ### Other
 ///
@@ -67,9 +75,20 @@ impl Api {
             .route("/sources", post(add_source))
             .route("/sources/{id}", get(get_source))
             .route("/sources/{id}", put(update_source))
+            .route("/sources/{id}/enabled", put(set_source_enabled))
             .route("/sources/{id}", delete(remove_source))
-            .route("/notifications", get(get_notifications))
-            .route("/notifications/{id}", post(reply_notification))
+            .route("/accounts", get(get_all_accounts))
+            .route("/accounts/{id}", delete(remove_account))
+            .route("/accounts/auth/start", post(start_account_auth))
+            .route(
+                "/accounts/auth/{session_id}/code",
+                post(submit_account_code),
+            )
+            .route(
+                "/accounts/auth/{session_id}/password",
+                post(submit_account_password),
+            )
+            .route("/accounts/auth/{session_id}", delete(cancel_account_auth))
             .route("/health", get(health))
             .fallback_service(ServeEmbed::<Assets>::new())
             .layer(cors)
@@ -153,6 +172,23 @@ pub async fn update_source(
     StatusCode::OK
 }
 
+#[derive(Deserialize)]
+pub struct SetSourceEnabledRequest {
+    pub enabled: bool,
+}
+
+pub async fn set_source_enabled(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<String>,
+    Json(body): Json<SetSourceEnabledRequest>,
+) -> StatusCode {
+    if let Err(e) = server.set_source_enabled(&id, body.enabled).await {
+        tracing::error!("failed to toggle source {id}: {e}");
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    StatusCode::OK
+}
+
 pub async fn remove_source(
     State(server): State<Arc<Server>>,
     Path(id): Path<String>,
@@ -164,22 +200,87 @@ pub async fn remove_source(
     StatusCode::OK
 }
 
-pub async fn get_notifications(
+pub async fn get_all_accounts(
     State(server): State<Arc<Server>>,
-) -> (StatusCode, Json<Vec<Notification>>) {
-    let ntf = server.get_notifications().await;
-    (StatusCode::OK, Json(ntf))
+) -> (StatusCode, Json<Vec<AccountInfo>>) {
+    match server.get_all_accounts().await {
+        Ok(accounts) => (StatusCode::OK, Json(accounts)),
+        Err(e) => {
+            tracing::error!("failed to get all accounts: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(Vec::new()))
+        }
+    }
 }
 
-pub async fn reply_notification(
+pub async fn remove_account(
     State(server): State<Arc<Server>>,
     Path(id): Path<String>,
-    Json(value): Json<String>,
 ) -> StatusCode {
-    if let Err(e) = server.reply_notification(&id, &value).await {
-        tracing::error!("failed to reply notification: {e}");
+    if let Err(e) = server.remove_account(&id).await {
+        tracing::error!("failed to remove account: {e}");
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
+    StatusCode::OK
+}
+
+pub async fn start_account_auth(
+    State(server): State<Arc<Server>>,
+    Json(body): Json<StartAuthRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match server.start_account_auth(body).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))),
+        Err(e) => {
+            tracing::warn!("account auth start failed: {e}");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
+pub async fn submit_account_code(
+    State(server): State<Arc<Server>>,
+    Path(session_id): Path<String>,
+    Json(body): Json<AuthCodeRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match server.submit_account_code(&session_id, body.code).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))),
+        Err(e) => {
+            tracing::warn!("account auth code failed: {e}");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
+pub async fn submit_account_password(
+    State(server): State<Arc<Server>>,
+    Path(session_id): Path<String>,
+    Json(body): Json<AuthPasswordRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match server
+        .submit_account_password(&session_id, body.password)
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))),
+        Err(e) => {
+            tracing::warn!("account auth password failed: {e}");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
+pub async fn cancel_account_auth(
+    State(server): State<Arc<Server>>,
+    Path(session_id): Path<String>,
+) -> StatusCode {
+    server.cancel_account_auth(&session_id).await;
     StatusCode::OK
 }
 
