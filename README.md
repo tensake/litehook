@@ -1,4 +1,4 @@
-# Litehook
+![Litehook](./docs/banner.png)
 
 [![Rust](https://img.shields.io/badge/Rust-%23000000.svg?e&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=fff)](https://hub.docker.com/r/kitfc/litehook)
@@ -6,13 +6,15 @@
 [![Release](https://img.shields.io/github/v/release/tensake/litehook)](https://github.com/tensake/litehook/releases)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/tensake/litehook)
 
-Litehook is a self-hosted social media monitoring tool and a webhook server. Supports public and private channels or even DMs if you use a self-bot. It has support for SOCKS proxies, Docker deployment, has HTTP API and includes a lightweight web dashboard.
+Litehook is a self-hosted social media monitoring tool and webhook server built with Rust. It supports public and private channels, private groups, DMs, and user status/profile monitoring via a Telegram self-bot, as well as account-free public channel scraping. Includes an embedded web dashboard, reusable account management, SOCKS5 proxy support, a REST API, and Docker deployment.
 
 ## Dashboard Screenshot
 
-![Dashboard Screenshot](https://10ku.net/litehook/demo/dashboard-v3.0.png)
+![Dashboard Screenshot](./docs/dashboard.png)
 
 ## Features
+
+Telegram support has both scraper and self-bot support, meaning you can use your account in telegram to listen to Private Groups and DMs and use Scraper to monitor Public channels that have preview for web enabled by using poll-based scraping.
 
 | Platform | Scraper Support | Self-Bot Support |
 | -------- | --------------- | ---------------- |
@@ -42,7 +44,12 @@ Litehook is a self-hosted social media monitoring tool and a webhook server. Sup
 
 ## How it works
 
-Litehook works by scraping public telegram channels at a set interval, which doesn't require any authorization, or authenticate with user account to get all DMs and private channels. It saves posts to the database and sends webhook if the post is new. You can see the [Webhook Documentation](#webhook-documentation) below. You can also setup [Environment Variables](#environment-variables) for litehook.
+Litehook monitors sources in two ways:
+
+- Telegram Scraper polls public `t.me/s/<channel>` pages at a set interval and delivers a webhook for each new post.
+- Telegram Client connects via TDLib using a saved account from the **Accounts** tab to stream real-time events.
+
+Listeners can be created, edited, or toggled on/off from the dashboard or REST API. See the [Webhook Documentation](#webhook-documentation) and [Environment Variables](#environment-variables) sections below for setup details.
 
 ## Build from source
 
@@ -103,7 +110,7 @@ Every source delivers webhooks via `POST` using the same v1 JSON envelope. Your 
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "timestamp": "2026-12-26T17:25:10Z",
   "source": {
-    "id": "tenku",
+    "id": "tech_news",
     "kind": "telegram_client",
     "platform": "telegram"
   },
