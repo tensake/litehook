@@ -1,7 +1,7 @@
 use crate::Server;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{delete, get, post, put},
 };
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::EnvConfig;
-use crate::model::{AccountInfo, Health};
+use crate::model::{AccountInfo, Health, WebhookRun};
 use crate::sources::telegram::{AuthCodeRequest, AuthPasswordRequest, StartAuthRequest};
 use crate::sources::{SourceConfig, SourceInfo};
 
@@ -47,6 +47,15 @@ struct Assets;
 /// | `POST` | `/accounts/auth/{session_id}/code` | [submit_account_code] |
 /// | `POST` | `/accounts/auth/{session_id}/password` | [submit_account_password] |
 /// | `DELETE` | `/accounts/auth/{session_id}` | [cancel_account_auth] |
+///
+/// ### History
+///
+/// | Method | Path | Handler |
+/// |--------|------|---------|
+/// | `GET` | `/history` | [list_history] |
+/// | `DELETE` | `/history` | [clear_history] |
+/// | `GET` | `/history/{id}` | [get_history_run] |
+/// | `POST` | `/history/{id}/replay` | [replay_history_run] |
 ///
 /// ### Other
 ///
@@ -89,6 +98,9 @@ impl Api {
                 post(submit_account_password),
             )
             .route("/accounts/auth/{session_id}", delete(cancel_account_auth))
+            .route("/history", get(list_history).delete(clear_history))
+            .route("/history/{id}", get(get_history_run))
+            .route("/history/{id}/replay", post(replay_history_run))
             .route("/health", get(health))
             .fallback_service(ServeEmbed::<Assets>::new())
             .layer(cors)
@@ -282,6 +294,100 @@ pub async fn cancel_account_auth(
 ) -> StatusCode {
     server.cancel_account_auth(&session_id).await;
     StatusCode::OK
+}
+
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    pub source_id: Option<String>,
+    pub event: Option<String>,
+    pub success: Option<bool>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+pub async fn list_history(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<HistoryQuery>,
+) -> (StatusCode, Json<Vec<WebhookRun>>) {
+    let source_id = query.source_id.as_deref().filter(|s| !s.is_empty());
+    let event = query.event.as_deref().filter(|s| !s.is_empty());
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+
+    match server
+        .list_webhook_runs(source_id, event, query.success, limit, offset)
+        .await
+    {
+        Ok(runs) => (StatusCode::OK, Json(runs)),
+        Err(e) => {
+            tracing::error!("failed to list webhook history: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(Vec::new()))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ClearHistoryQuery {
+    pub older_than_days: Option<i64>,
+}
+
+pub async fn clear_history(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<ClearHistoryQuery>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(days) = query.older_than_days
+        && days < 1
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "older_than_days must be at least 1" })),
+        );
+    }
+
+    match server.clear_webhook_runs(query.older_than_days).await {
+        Ok(deleted) => (StatusCode::OK, Json(serde_json::json!({ "deleted": deleted }))),
+        Err(e) => {
+            tracing::error!("failed to clear webhook history: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
+pub async fn get_history_run(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<Option<WebhookRun>>) {
+    match server.get_webhook_run(&id).await {
+        Ok(Some(run)) => (StatusCode::OK, Json(Some(run))),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(None)),
+        Err(e) => {
+            tracing::error!("failed to get webhook run {id}: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(None))
+        }
+    }
+}
+
+pub async fn replay_history_run(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match server.replay_webhook_run(&id).await {
+        Ok(Some(run)) => (StatusCode::OK, Json(serde_json::json!(run))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "webhook run not found" })),
+        ),
+        Err(e) => {
+            tracing::error!("failed to replay webhook run {id}: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
 }
 
 pub async fn health(State(server): State<Arc<Server>>) -> (StatusCode, Json<Health>) {

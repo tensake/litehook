@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, Match, Show, Switch } from 'sol
 import { fetchHealth, listAccounts, listListeners, removeAccount, setListenerEnabled } from './api';
 import { AddAccountModal } from './components/AddAccountModal';
 import { AccountsPage } from './pages/AccountsPage';
+import { HistoryPage } from './pages/HistoryPage';
 import { ListenerEditorPage } from './pages/ListenerEditorPage';
 import { ListenersPage } from './pages/ListenersPage';
 import type { Account, HealthStatus, Listener, Route } from './types';
@@ -9,6 +10,7 @@ import type { Account, HealthStatus, Listener, Route } from './types';
 function parseHash(): Route {
   const hash = window.location.hash.replace(/^#/, '') || '/listeners';
   if (hash === '/accounts') return { page: 'accounts' };
+  if (hash === '/history') return { page: 'history' };
   if (hash === '/listeners/new') return { page: 'listener-new' };
   const editMatch = hash.match(/^\/listeners\/(.+)$/);
   if (editMatch) return { page: 'listener-edit', id: decodeURIComponent(editMatch[1]) };
@@ -64,7 +66,10 @@ export function App() {
     return listeners().find((l) => l.id === r.id) ?? null;
   });
 
-  const isListenersTab = () => route().page !== 'accounts';
+  const isListenersTab = () => {
+    const page = route().page;
+    return page === 'listeners' || page === 'listener-new' || page === 'listener-edit';
+  };
 
   const handleAccountAdded = (account: Account) => {
     setAccounts((prev) => [...prev.filter((a) => a.id !== account.id), account]);
@@ -112,6 +117,13 @@ export function App() {
             aria-current={route().page === 'accounts' ? 'page' : undefined}
           >
             Accounts
+          </a>
+          <a
+            href="#/history"
+            class="nav-tab"
+            aria-current={route().page === 'history' ? 'page' : undefined}
+          >
+            History
           </a>
         </nav>
       </header>
@@ -185,6 +197,10 @@ export function App() {
               onAdd={() => setAddAccountOpen(true)}
               onDelete={handleAccountDeleted}
             />
+          </Match>
+
+          <Match when={route().page === 'history'}>
+            <HistoryPage listeners={listeners()} />
           </Match>
         </Switch>
       </main>
