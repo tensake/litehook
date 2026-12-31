@@ -297,7 +297,12 @@ impl Server {
             .db
             .get_source(&original.source_id)
             .await?
-            .and_then(|s| s.raw.get("webhook_url").and_then(|v| v.as_str()).map(str::to_owned))
+            .and_then(|s| {
+                s.raw
+                    .get("webhook_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
             .filter(|u| !u.is_empty());
         let replayed = events::replay_webhook_run(
             &self.webhook_client,

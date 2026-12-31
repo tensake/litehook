@@ -452,17 +452,38 @@ mod tests {
     #[tokio::test]
     async fn test_clear_webhook_runs() {
         let db = Db::new(":memory:").await.unwrap();
-        db.insert_webhook_run(&sample_run("old", "news", "message.created", true, "2026-12-01T00:00:00Z"))
-            .await
-            .unwrap();
-        db.insert_webhook_run(&sample_run("mid", "news", "message.created", true, "2026-12-20T00:00:00Z"))
-            .await
-            .unwrap();
-        db.insert_webhook_run(&sample_run("new", "news", "message.created", true, "2026-12-30T00:00:00Z"))
-            .await
-            .unwrap();
+        db.insert_webhook_run(&sample_run(
+            "old",
+            "news",
+            "message.created",
+            true,
+            "2026-12-01T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+        db.insert_webhook_run(&sample_run(
+            "mid",
+            "news",
+            "message.created",
+            true,
+            "2026-12-20T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+        db.insert_webhook_run(&sample_run(
+            "new",
+            "news",
+            "message.created",
+            true,
+            "2026-12-30T00:00:00Z",
+        ))
+        .await
+        .unwrap();
 
-        let deleted_old = db.clear_webhook_runs(Some("2026-12-15T00:00:00Z")).await.unwrap();
+        let deleted_old = db
+            .clear_webhook_runs(Some("2026-12-15T00:00:00Z"))
+            .await
+            .unwrap();
         assert_eq!(deleted_old, 1);
 
         let remaining = db.list_webhook_runs(None, None, None, 10, 0).await.unwrap();

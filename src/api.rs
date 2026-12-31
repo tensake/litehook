@@ -345,7 +345,10 @@ pub async fn clear_history(
     }
 
     match server.clear_webhook_runs(query.older_than_days).await {
-        Ok(deleted) => (StatusCode::OK, Json(serde_json::json!({ "deleted": deleted }))),
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": deleted })),
+        ),
         Err(e) => {
             tracing::error!("failed to clear webhook history: {e}");
             (
