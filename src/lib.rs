@@ -22,6 +22,7 @@ pub struct Server {
 
     sources: Mutex<HashMap<String, Arc<Box<dyn Source + Send>>>>,
     db: db::Db,
+    webhook_client: reqwest::Client,
 
     cmd_tx: mpsc::Sender<SourceCmd>,
     cmd_rx: Mutex<Option<mpsc::Receiver<SourceCmd>>>,
@@ -52,6 +53,7 @@ impl Server {
             shutdown: CancellationToken::new(),
             sources: Mutex::new(HashMap::new()),
             db,
+            webhook_client: events::build_webhook_client(),
             cmd_tx,
             cmd_rx: Mutex::new(Some(cmd_rx)),
             event_tx,
@@ -264,6 +266,64 @@ impl Server {
             ok: true,
             sources: sources.len(),
         })
+    }
+
+    /// List recorded webhook delivery runs with recent first.
+    pub async fn list_webhook_runs(
+        &self,
+        source_id: Option<&str>,
+        event: Option<&str>,
+        success: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<model::WebhookRun>> {
+        self.db
+            .list_webhook_runs(source_id, event, success, limit, offset)
+            .await
+    }
+
+    /// Get a single recorded webhook run by id.
+    pub async fn get_webhook_run(&self, id: &str) -> anyhow::Result<Option<model::WebhookRun>> {
+        self.db.get_webhook_run(id).await
+    }
+
+    /// Replay a recorded webhook run using the source's current webhook URL (falling back
+    /// to the recorded URL if the source no longer exists) and persist the new attempt.
+    pub async fn replay_webhook_run(&self, id: &str) -> anyhow::Result<Option<model::WebhookRun>> {
+        let Some(original) = self.db.get_webhook_run(id).await? else {
+            return Ok(None);
+        };
+        let current_url = self
+            .db
+            .get_source(&original.source_id)
+            .await?
+            .and_then(|s| {
+                s.raw
+                    .get("webhook_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .filter(|u| !u.is_empty());
+        let replayed = events::replay_webhook_run(
+            &self.webhook_client,
+            &self.db,
+            &original,
+            current_url.as_deref(),
+        )
+        .await?;
+        Ok(Some(replayed))
+    }
+
+    /// Delete webhook runs older than `older_than_days` days, or all runs when `None`.
+    pub async fn clear_webhook_runs(&self, older_than_days: Option<i64>) -> anyhow::Result<u64> {
+        let cutoff = older_than_days.map(|days| {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            model::format_iso8601_utc(now_secs.saturating_sub(days.saturating_mul(86_400)))
+        });
+        self.db.clear_webhook_runs(cutoff.as_deref()).await
     }
 
     /// Shutdowns all [Source]s.

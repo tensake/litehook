@@ -13,6 +13,7 @@ export default defineConfig({
     proxy: {
       '/sources': 'http://localhost:4101',
       '/accounts': 'http://localhost:4101',
+      '/history': 'http://localhost:4101',
       '/health': 'http://localhost:4101',
     },
   },

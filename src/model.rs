@@ -320,6 +320,25 @@ impl From<Account> for AccountInfo {
     }
 }
 
+/// Recorded webhook delivery attempt stored in SQLite.
+#[derive(Serialize, Deserialize, FromRow, Clone, Debug, PartialEq)]
+pub struct WebhookRun {
+    pub id: String,
+    pub delivery_id: String,
+    pub source_id: String,
+    pub source_kind: String,
+    pub platform: String,
+    pub event: String,
+    pub webhook_url: String,
+    pub payload: serde_json::Value,
+    pub success: bool,
+    pub status_code: Option<i64>,
+    pub error: Option<String>,
+    pub attempts: i64,
+    pub created_at: String,
+    pub replay_of: Option<String>,
+}
+
 /// Health check result
 #[derive(Serialize)]
 pub struct Health {

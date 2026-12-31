@@ -45,11 +45,37 @@ export interface HealthStatus {
   sources: number;
 }
 
+export interface WebhookRun {
+  id: string;
+  delivery_id: string;
+  source_id: string;
+  source_kind: string;
+  platform: string;
+  event: string;
+  webhook_url: string;
+  payload: Record<string, unknown>;
+  success: boolean;
+  status_code: number | null;
+  error: string | null;
+  attempts: number;
+  created_at: string;
+  replay_of: string | null;
+}
+
+export interface HistoryQuery {
+  source_id?: string;
+  event?: string;
+  success?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
 export type Route =
   | { page: 'listeners' }
   | { page: 'listener-new' }
   | { page: 'listener-edit'; id: string }
-  | { page: 'accounts' };
+  | { page: 'accounts' }
+  | { page: 'history' };
 
 export const TELEGRAM_EVENTS = [
   'messages',

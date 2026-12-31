@@ -2,9 +2,11 @@ import type {
   Account,
   AuthStepResponse,
   HealthStatus,
+  HistoryQuery,
   Listener,
   ListenerPayload,
   NewAccountCredentials,
+  WebhookRun,
 } from './types';
 
 async function readErrorMessage(res: Response): Promise<string> {
@@ -104,6 +106,28 @@ export async function cancelAccountAuth(sessionId: string): Promise<void> {
   } catch {
     // Best-effort cleanup on dialog close
   }
+}
+
+export function listHistory(query: HistoryQuery = {}): Promise<WebhookRun[]> {
+  const params = new URLSearchParams();
+  if (query.source_id) params.set('source_id', query.source_id);
+  if (query.event) params.set('event', query.event);
+  if (query.success !== undefined) params.set('success', String(query.success));
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+  const qs = params.toString();
+  return fetchJson<WebhookRun[]>(qs ? `/history?${qs}` : '/history');
+}
+
+export function replayWebhookRun(id: string): Promise<WebhookRun> {
+  return fetchJson<WebhookRun>(`/history/${encodeURIComponent(id)}/replay`, {
+    method: 'POST',
+  });
+}
+
+export function clearHistory(olderThanDays?: number): Promise<{ deleted: number }> {
+  const qs = olderThanDays !== undefined ? `?older_than_days=${olderThanDays}` : '';
+  return fetchJson<{ deleted: number }>(`/history${qs}`, { method: 'DELETE' });
 }
 
 export function parseCommaList(value: unknown): string[] {
